@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { resolveMaxTokens, resolvePrice } from "../generated.ts";
 import { DEFAULT, resolve, type ThinkingLevelMap } from "../thinking-levels.ts";
 
 test("a model that doesn't think has no map", () => {
@@ -194,4 +195,14 @@ test("string boolean values are read as the booleans they stand for", () => {
 		high: null,
 		xhigh: null,
 	});
+});
+test("a variant inherits its family's price and max output tokens", () => {
+	assert.deepEqual(resolvePrice("deepseek-v4.1-flash:1214"), resolvePrice("deepseek-v4.1-flash"));
+	assert.notDeepEqual(resolvePrice("deepseek-v4.1-flash:1214"), {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+	});
+	assert.equal(resolveMaxTokens("deepseek-v4.1-flash:1214"), 393216);
 });

@@ -13,16 +13,21 @@ import {
 	type Context,
 	epochOf,
 	type FacetHost,
+	type Factory,
 	isChordError,
 	type JsonValue,
 	type MessageData,
 	method,
+	nul,
 	obj,
+	oneOf,
 	type PiRoamPrincipal,
 	PluginError,
 	type Problem,
 	type Reference,
 	reportError,
+	type Static,
+	str,
 	unknown,
 	type Writable,
 } from "@earendil-works/pi-roam/v1";
@@ -46,11 +51,11 @@ import {
 	typedModelInfo,
 	usableModels,
 } from "@earendil-works/pi-roam/v1/server/providers";
-import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
-import { FETCH_TIMEOUT_MS, fetchCatalog, fetchModelIds } from "./catalog-fetch.ts";
+import { Secrets, valueUnavailable, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { ModelsKind } from "./contract.ts";
 import { messages } from "./messages.ts";
 import { ollamacloudPlugin } from "./plugin.ts";
+import { type SharedCatalog, SharedCatalogCache } from "./shared-catalog.ts";
 import { type CatalogRow, OllamaStore, type SavedCatalog } from "./store.ts";
 
 /** How long after a good check the next one is due. */
@@ -61,6 +66,12 @@ const RETRY_MS = 15 * 60 * 1000;
 
 /** How long a check has from its key on, its saves included. */
 const BUDGET_MS = 30_000;
+
+/** What the kind knows of its key: not read yet, read, gone for good, or unreadable for now. */
+export const KeyState = oneOf("unknown", "usable", "missing", "unavailable");
+
+/** What the kind knows of its key (see `KeyState`). */
+export type KeyState = Static<typeof KeyState>;
 
 /** What the models are for a model provider thing now (`shown`). */
 export type Shown =
@@ -118,6 +129,10 @@ export type CatalogOps = {
 	readonly keyOf: (token: string, context: Context) => Promise<string>;
 	/** The saved catalog copy set, bound to the `token` the fetch used. */
 	readonly saveCatalog: (token: string, catalog: SavedCatalog, context: Context) => Promise<void>;
+	/** What a read of the key found (`unknown` while no token is followed). */
+	readonly keyState?: (state: KeyState) => void;
+	/** The Pi's shared live catalog (one network fetch per freshness window for every provider). */
+	readonly shared: SharedCatalog;
 };
 
 /** An error saying `message`, with `details` ("": none), as the kind's members refuse. */
@@ -135,30 +150,49 @@ function wordsOf(error: unknown): string {
 	return (error instanceof Error ? error.message : String(error)).trim();
 }
 
-/** The stored credential as its plain key (pi-ai's API key credential), the bytes zeroed before the key is kept. */
+/** A stored credential that is not one this plugin can use (its bytes never reach an error). */
+class UnusableKey extends Error {}
+
+/**
+ * The stored credential as its plain key (pi-ai's API key credential). The vault's bytes are zeroed by `withSecret`;
+ * the decoded string cannot be, so it lives only as long as its caller keeps it.
+ */
 function decodeKey(value: Uint8Array): string {
-	const credential = JSON.parse(new TextDecoder().decode(value)) as unknown;
-	if (typeof credential !== "object" || credential === null) throw new Error("the stored credential is not one");
-	const at = credential as { readonly type?: unknown; readonly key?: unknown };
-	if (at.type !== "api_key" || typeof at.key !== "string" || at.key === "") {
-		throw new Error("the stored key is not one this Pi can use");
+	let credential: unknown;
+	try {
+		credential = JSON.parse(new TextDecoder().decode(value));
+	} catch {
+		throw new UnusableKey();
 	}
+	if (typeof credential !== "object" || credential === null) throw new UnusableKey();
+	const at = credential as { readonly type?: unknown; readonly key?: unknown };
+	if (at.type !== "api_key" || typeof at.key !== "string" || at.key === "") throw new UnusableKey();
 	return at.key;
 }
 
 /**
  * The kind's key read from Secrets: its credential's plain key, for the requests' Bearer (and never for a log, a page
- * or an error). Unreadable in any way: refused as `keyGone`, a sign-in again to say.
+ * or an error). Reports its state through `onState`: `usable`, `missing` (gone, damaged or not a key: a sign-in again)
+ * or `unavailable` (the vault failed now: a retry).
  */
 export function keyOf(
 	secrets: Reference<typeof Secrets>,
 	provider: ProviderId,
+	onState?: (state: KeyState, token: string, context: Context) => void,
 ): (token: string, context: Context) => Promise<string> {
 	return async (token: string, context: Context) => {
 		try {
-			return await withSecret(secrets, { thing: provider, token }, decodeKey, context);
-		} catch {
-			throw ollamacloudError(messages.message("keyGone"), "");
+			const key = await withSecret(secrets, { thing: provider, token }, decodeKey, context);
+			onState?.("usable", token, context);
+			return key;
+		} catch (error: unknown) {
+			if (context.abortSignal?.aborted === true) throw error;
+			if (error instanceof UnusableKey || valueUnavailable(error)) {
+				onState?.("missing", token, context);
+				throw ollamacloudError(messages.message("keyGone"), "");
+			}
+			onState?.("unavailable", token, context);
+			throw ollamacloudError(messages.message("keyUnavailable"), "");
 		}
 	};
 }
@@ -192,12 +226,26 @@ export class OllamaCloudModels {
 	#followed: string | null = null;
 	#runs = new AbortController();
 	#ended: AbortSignal | undefined;
+	/** The shared snapshot last shown and saved. */
+	#applied: SavedCatalog | null = null;
+	/** The snapshot last asked to show (a newer one supersedes an older save). */
+	#requested: { readonly snapshot: SavedCatalog; readonly token: string } | null = null;
+	/** The save of the snapshot being applied, so a caller never finishes before it. */
+	#saving: { readonly snapshot: SavedCatalog; readonly token: string; readonly done: Promise<void> } | null = null;
+	readonly #unsubscribe: () => void;
 
 	constructor(catalog: CatalogOps, shown: Writable<Shown>) {
 		this.#catalog = catalog;
 		this.#shown = shown;
+		// Another provider's refresh reaches this one through the shared catalog.
+		this.#unsubscribe = catalog.shared.subscribe((snapshot) => this.#onShared(snapshot));
 		// Not usable until `follow` says so.
 		this.#schedule.pause();
+	}
+
+	/** Ends the shared-catalog subscription (the object's close). */
+	close(): void {
+		this.#unsubscribe();
 	}
 
 	/** The models shown now (a member's plain read of them). */
@@ -218,6 +266,10 @@ export class OllamaCloudModels {
 		this.#runs = new AbortController();
 		if (this.#ended?.aborted === true) this.#runs.abort();
 		this.#shown.set(NO_SHOWN);
+		this.#applied = null;
+		// An old token's save may still be running: it must not mark its snapshot applied for the new one.
+		this.#requested = null;
+		this.#catalog.keyState?.(token === null ? "missing" : "unknown");
 		if (token === null) {
 			this.#schedule.dueAt(Number.POSITIVE_INFINITY);
 			this.#schedule.pause();
@@ -253,7 +305,7 @@ export class OllamaCloudModels {
 	 * Checks now, after a run under way: the list fetched with the token followed and saved, bound to it. The token's
 	 * change or the object's end stops it; else it runs to its end, bounded by `BUDGET_MS`.
 	 */
-	check(context: Context): Promise<CheckOutcome> {
+	check(context: Context, force = false): Promise<CheckOutcome> {
 		return this.#line.run(async () => {
 			const token = this.#followed;
 			if (token === null) return SIGNED_OUT;
@@ -262,7 +314,7 @@ export class OllamaCloudModels {
 					? this.#runs.signal
 					: AbortSignal.any([this.#runs.signal, context.abortSignal]);
 			try {
-				await this.#fetchNow(token, stopped, context);
+				await this.#fetchNow(token, stopped, context, force);
 			} catch (error: unknown) {
 				if (stopped.aborted) return SUPERSEDED;
 				// The key never reaches a message: the fetches answer in words of their own.
@@ -287,7 +339,7 @@ export class OllamaCloudModels {
 
 	/** A person's Refresh (its method's run): to its end under no caller's context, its outcome as its words. */
 	async refresh(): Promise<null> {
-		const outcome = await this.check(BACKGROUND_CONTEXT);
+		const outcome = await this.check(BACKGROUND_CONTEXT, true);
 		switch (outcome.kind) {
 			case "done":
 				return null;
@@ -301,10 +353,73 @@ export class OllamaCloudModels {
 		}
 	}
 
+	/**
+	 * Shows `snapshot` (and saves it under `token`) once per catalog. Called for this provider's own fetch and for
+	 * every other provider's through the shared catalog.
+	 */
+	async #apply(snapshot: SavedCatalog, token: string): Promise<void> {
+		// A save under way for this snapshot is the caller's to wait for: the shared notice starts it for every
+		// provider, and a provider's own check must not finish before its own save did.
+		if (this.#saving?.snapshot === snapshot && this.#saving.token === token) return this.#saving.done;
+		if (this.#applied === snapshot) return;
+		let models: AnyModel[];
+		try {
+			models = usableModels(snapshot.models, "the shared list of an Ollama Cloud model provider");
+		} catch (error: unknown) {
+			reportError("john.ollamacloud: the shared Ollama Cloud models were not shown", error, BACKGROUND_CONTEXT);
+			return;
+		}
+		this.#requested = { snapshot, token };
+		this.#shown.set(listedOf(models, { kind: "refreshed", at: epochOf(snapshot.checkedAt) }));
+		this.#schedule.dueAt(snapshot.checkedAt + REFRESH_MS);
+		const requested = this.#requested;
+		const done = (async () => {
+			try {
+				await this.#catalog.saveCatalog(token, snapshot, BACKGROUND_CONTEXT);
+				// Only the latest request of the token followed marks the snapshot saved; a failed save stays retryable.
+				if (this.#requested === requested && this.#followed === token) this.#applied = snapshot;
+			} catch (error: unknown) {
+				reportError("john.ollamacloud: the shared Ollama Cloud models were not saved", error, BACKGROUND_CONTEXT);
+			}
+		})();
+		this.#saving = { snapshot, token, done };
+		await done;
+		if (this.#saving?.done === done) this.#saving = null;
+	}
+
+	/** Another provider's refresh reached this one through the shared catalog. */
+	#onShared(snapshot: SavedCatalog): void {
+		const token = this.#followed;
+		if (token === null) return;
+		void this.#apply(snapshot, token);
+	}
+
 	/** The saved list of the token followed shown again (no request), its next check set by its age. */
 	async #restore(token: string, signal: AbortSignal, context: Context): Promise<void> {
-		const saved = await this.#catalog.catalogNow(context);
+		let saved: CatalogRow | null;
+		try {
+			saved = await this.#catalog.catalogNow(context);
+		} catch (error: unknown) {
+			if (signal.aborted || isChordError(error, "released")) return;
+			reportError("john.ollamacloud: a model provider's saved Ollama Cloud models were not read", error, context);
+			this.#shown.set({
+				kind: "failed",
+				catalog: { kind: "failed", message: messages.message("modelsUnlisted"), details: wordsOf(error) },
+			});
+			this.#schedule.dueIn(RETRY_MS);
+			return;
+		}
 		if (signal.aborted) return;
+		const shared = this.#catalog.shared.current;
+		if (shared !== null) {
+			const newer = saved === null || saved.token !== token || shared.checkedAt > saved.catalog.checkedAt;
+			if (newer) {
+				// The shared list is the same for every provider: show it and save it under this token too.
+				await this.#apply(shared, token);
+				await this.#catalog.keyOf(token, context).catch(() => undefined);
+				return;
+			}
+		}
 		// No list for the token followed (never fetched, or another token's): a check at once.
 		if (saved === null || saved.token !== token) {
 			this.#schedule.dueAt(0);
@@ -312,8 +427,12 @@ export class OllamaCloudModels {
 		}
 		try {
 			const models = usableModels(saved.catalog.models, "the saved list of an Ollama Cloud model provider");
+			this.#applied = saved.catalog;
 			this.#shown.set(listedOf(models, { kind: "refreshed", at: epochOf(saved.catalog.checkedAt) }));
 			this.#schedule.dueAt(saved.catalog.checkedAt + REFRESH_MS);
+			this.#catalog.shared.adopt(saved.catalog);
+			// The list may be months old and no check due: the status still needs to know whether the key is there.
+			await this.#catalog.keyOf(token, context).catch(() => undefined);
 		} catch (error: unknown) {
 			if (signal.aborted || isChordError(error, "released")) return;
 			reportError("john.ollamacloud: a model provider's saved Ollama Cloud models were not shown", error, context);
@@ -325,22 +444,13 @@ export class OllamaCloudModels {
 		}
 	}
 
-	/** The list fetched now with `token`, its save bound to it, and the shown list replaced. */
-	async #fetchNow(token: string, stopped: AbortSignal, context: Context): Promise<void> {
+	/** The list fetched through the Pi's shared catalog with `token`, shown and saved. */
+	async #fetchNow(token: string, stopped: AbortSignal, context: Context, force: boolean): Promise<void> {
 		const deadline = AbortSignal.timeout(BUDGET_MS);
 		const signal = AbortSignal.any([stopped, deadline]);
 		const key = await this.#catalog.keyOf(token, context);
-		const ids = await fetchModelIds(key, FETCH_TIMEOUT_MS, signal);
-		const { models, failed } = await fetchCatalog(ids, key, FETCH_TIMEOUT_MS, signal);
-		if (failed > 0) {
-			// A partial list is not the catalog: keeping it would hide the models whose details were lost for four hours.
-			throw new Error(`${failed} of Ollama Cloud's models could not be read; keeping the last good list instead.`);
-		}
-		if (models.length === 0) {
-			throw new Error("The models listed at ollama.com here include no model Pi can use.");
-		}
-		await this.#catalog.saveCatalog(token, { models: [...models], checkedAt: Date.now() }, context);
-		this.#shown.set(listedOf(models, { kind: "refreshed", at: epochOf(Date.now()) }));
+		const snapshot = await this.#catalog.shared.fetch(key, signal, force);
+		await this.#apply(snapshot, token);
 	}
 }
 
@@ -364,13 +474,16 @@ export class Queue {
  * no sign-in, and with its words when it fails). Server code of this plugin only.
  */
 export const OllamaOffered = ollamacloudPlugin.local("models-offered", {
-	version: 1,
+	version: 2,
 	params: { provider: ProviderId },
 	members: {
 		rows: ModelRows,
 		typed: arr(TypedModelInfo),
 		catalog: ModelCatalog,
 		refreshedAt: ModelsRefreshedAt,
+		keyState: KeyState,
+		/** A caller's reading of the key (a request's `authorize`) says what it found, for the status. */
+		noteKeyState: method(obj({ token: str(), state: KeyState }), nul()),
 		definition: method(obj({ model: ModelId }), unknown()),
 		refresh: method(obj({})),
 	},
@@ -392,21 +505,28 @@ export const OLLAMA_MODEL_DEFINITIONS: ModelDefinitionSource = {
 
 /** Serves `OllamaOffered` on `host`: the fetching of each model provider thing's models, and what its members read. */
 export function serveOllamaModels(host: FacetHost<PiRoamPrincipal>): void {
-	host.serve(OllamaOffered, ({ provider }, self) => {
+	// One shared catalog for every provider thing on this Pi: one network refresh per freshness window, not one each.
+	const shared = new SharedCatalogCache();
+	const factory: Factory<typeof OllamaOffered, PiRoamPrincipal> = ({ provider }, self) => {
 		const store = self.get(OllamaStore, {});
 		const secrets = self.get(Secrets, {});
 		/** The credential's row watched, its token (or none) derived from it. */
 		const row = self.liveQuery(store.tokens.one, { provider }, { first: 1 });
 		const tokenOf = self.derive([row], ([{ rows }]): string | null => rows[0]?.token ?? null);
+		const shown = self.writable<Shown>(NO_SHOWN);
+		const keyState = self.writable<KeyState>("unknown");
 		/** `provider`'s saved catalog copy, read and written through the store's tables. */
 		const ops: CatalogOps = {
 			// The saved catalog copy with the token it was fetched with; the class says whether it is the token followed.
 			catalogNow: async (context) => await store.readCatalog({ provider }, context),
-			keyOf: keyOf(secrets, provider),
+			keyOf: keyOf(secrets, provider, (state, token) => {
+				if (tokenOf.value === token) keyState.set(state);
+			}),
 			saveCatalog: (token, catalog, context) =>
 				store.saveCatalog({ provider, token, catalog }, context).then(() => undefined),
+			keyState: (state) => keyState.set(state),
+			shared,
 		};
-		const shown = self.writable<Shown>(NO_SHOWN);
 		const models = new OllamaCloudModels(ops, shown);
 		self.open(
 			(ctx) => {
@@ -414,7 +534,7 @@ export function serveOllamaModels(host: FacetHost<PiRoamPrincipal>): void {
 				if (ctx.abortSignal !== undefined) models.endsWith(ctx.abortSignal);
 				return models.follow(tokenOf.value, ctx);
 			},
-			() => {},
+			() => models.close(),
 		);
 		self.on(tokenOf, async ({ value }, ctx) => models.follow(value, ctx));
 		self.onLive((ctx) => models.schedule(ctx));
@@ -436,6 +556,12 @@ export function serveOllamaModels(host: FacetHost<PiRoamPrincipal>): void {
 				if (token === null) return NOT_REFRESHABLE;
 				return listedShownOf(now)?.refreshedAt ?? NOT_REFRESHED;
 			}),
+			keyState: self.derive([keyState], ([state]) => state),
+			noteKeyState: async ({ token, state }) => {
+				// An old key's read never overwrites the state of the token followed now.
+				if (tokenOf.value === token) keyState.set(state);
+				return null;
+			},
 			definition: async ({ model }) => {
 				// Plain JSON (`modelDefinition` made it so; `unknown` in the schema).
 				const now = listedShownOf(models.shownNow());
@@ -443,5 +569,6 @@ export function serveOllamaModels(host: FacetHost<PiRoamPrincipal>): void {
 			},
 			refresh: () => models.refresh(),
 		};
-	});
+	};
+	host.serve(OllamaOffered, factory);
 }

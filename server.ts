@@ -3,6 +3,7 @@
 // Secrets under the thing, and out at the one use of each request or fetch (models.ts).
 
 import {
+	BACKGROUND_CONTEXT,
 	type Ctx,
 	defineFacet,
 	invalid,
@@ -24,10 +25,11 @@ import { thingServer } from "@earendil-works/pi-roam/v1/server";
 import { CredentialFlows, saveSignInCredential } from "@earendil-works/pi-roam/v1/server/auth";
 import { ModelDefinitions, setPromptCache } from "@earendil-works/pi-roam/v1/server/providers";
 import { Secrets } from "@earendil-works/pi-roam/v1/server/secrets";
-import { ModelsKind, PROVIDER_NAME, PROVIDER_TYPE } from "./contract.ts";
+import { ModelsKind } from "./contract.ts";
 import { modelsFlow } from "./flow.ts";
 import { messages } from "./messages.ts";
 import { keyOf, OLLAMA_MODEL_DEFINITIONS, OllamaOffered, serveOllamaModels } from "./models.ts";
+import { PROVIDER_NAME, PROVIDER_TYPE } from "./own.ts";
 import { ollamacloudPlugin } from "./plugin.ts";
 import { OllamaStore, serveOllamaStore } from "./store.ts";
 
@@ -100,17 +102,22 @@ export default defineFacet((host, self) => {
 			const store = self.get(OllamaStore, {});
 			const secrets = self.get(Secrets, {});
 			const offered = self.get(OllamaOffered, { provider });
-			const key = keyOf(secrets, provider);
+			// A request's key read also says what it found: a key gone since the last check flips the status at once.
+			const key = keyOf(secrets, provider, (state, token) => {
+				// Server-internal state: no caller's admission is needed to note it.
+				void offered.noteKeyState({ token, state }, BACKGROUND_CONTEXT).catch(() => undefined);
+			});
 			const promptCache = PromptCacheValue.at(self, provider);
 			const row = self.liveQuery(store.tokens.one, { provider }, { first: 1 });
 			return {
 				info: self.derive(
-					[row, offered.catalog],
-					([{ rows }, catalog]): ModelProviderInfo => ({
+					[row, offered.catalog, offered.keyState],
+					([{ rows }, catalog, keyState]): ModelProviderInfo => ({
 						providerType: PROVIDER_TYPE,
 						providerName: PROVIDER_NAME,
 						method: "api_key",
-						status: rows[0] === undefined ? "signInAgain" : "signedIn",
+						// No token, or the key is gone: a sign-in again. A vault failing now is not.
+						status: rows[0] === undefined || keyState === "missing" ? "signInAgain" : "signedIn",
 						catalog,
 					}),
 				),

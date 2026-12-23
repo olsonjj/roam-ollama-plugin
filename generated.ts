@@ -103,12 +103,21 @@ export const MODEL_REASONING_OPTIONS: Record<string, ModelsDevReasoningOption[]>
 	"qwen3.5:397b": [{ type: "toggle" }],
 };
 
-/** The price for model `id`, exact match only; zero for an unmapped model. */
-export function resolvePrice(id: string): ModelPrice {
-	return MODEL_PRICING[id] ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+/** `table`'s entry for `id`, exact first, then its `:tag` family (a variant inherits its family's metadata). */
+function entryFor<T>(id: string, table: Readonly<Record<string, T>>): T | undefined {
+	if (Object.hasOwn(table, id)) return table[id];
+	const colon = id.lastIndexOf(":");
+	if (colon <= 0) return undefined;
+	const family = id.slice(0, colon);
+	return Object.hasOwn(table, family) ? table[family] : undefined;
 }
 
-/** The probed max output tokens for model `id`, exact match only; 32768 for an unmapped model. */
+/** The price for model `id`, its family's for a variant; zero for an unmapped model. */
+export function resolvePrice(id: string): ModelPrice {
+	return entryFor(id, MODEL_PRICING) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+}
+
+/** The probed max output tokens for model `id`, its family's for a variant; 32768 for an unmapped model. */
 export function resolveMaxTokens(id: string): number {
-	return MODEL_MAX_OUTPUT_TOKENS[id] ?? 32768;
+	return entryFor(id, MODEL_MAX_OUTPUT_TOKENS) ?? 32768;
 }

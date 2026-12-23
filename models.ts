@@ -267,6 +267,8 @@ export class OllamaCloudModels {
 		if (this.#ended?.aborted === true) this.#runs.abort();
 		this.#shown.set(NO_SHOWN);
 		this.#applied = null;
+		// An old token's save may still be running: it must not mark its snapshot applied for the new one.
+		this.#requested = null;
 		this.#catalog.keyState?.(token === null ? "missing" : "unknown");
 		if (token === null) {
 			this.#schedule.dueAt(Number.POSITIVE_INFINITY);
@@ -374,8 +376,8 @@ export class OllamaCloudModels {
 		const done = (async () => {
 			try {
 				await this.#catalog.saveCatalog(token, snapshot, BACKGROUND_CONTEXT);
-				// Only the latest request marks the snapshot saved; a failed save stays retryable.
-				if (this.#requested === requested) this.#applied = snapshot;
+				// Only the latest request of the token followed marks the snapshot saved; a failed save stays retryable.
+				if (this.#requested === requested && this.#followed === token) this.#applied = snapshot;
 			} catch (error: unknown) {
 				reportError("john.ollamacloud: the shared Ollama Cloud models were not saved", error, BACKGROUND_CONTEXT);
 			}

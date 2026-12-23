@@ -349,3 +349,43 @@ test("one provider stopping its wait does not cancel the shared fetch", async ()
 	resolveFetch?.(snapshot);
 	assert.deepEqual(await healthy, snapshot);
 });
+test("a sign-in again while a save is running still shows and saves the shared list", async () => {
+	let releaseSave: (() => void) | undefined;
+	const saved: { token: string; snapshot: SavedCatalog }[] = [];
+	const shared = new SharedCatalogCache(async () => ({
+		models: [assembleModel("glm-5.3-flash", { capabilities: ["tools"] })],
+		checkedAt: 1,
+	}));
+	const ops: CatalogOps = {
+		catalogNow: async () => null,
+		keyOf: async () => "sk-test",
+		saveCatalog: async (token, snapshot) => {
+			saved.push({ token, snapshot });
+			if (saved.length === 1) {
+				await new Promise<void>((resolve) => {
+					releaseSave = resolve;
+				});
+			}
+		},
+		shared,
+	};
+	const models = new OllamaCloudModels(ops, shownCell());
+	try {
+		await models.follow("token-a", {} as Context);
+		const checking = models.check({} as Context);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		// The key changes while the first save is held open.
+		const following = models.follow("token-b", {} as Context);
+		releaseSave?.();
+		await Promise.all([checking, following]);
+		const shown = models.shownNow();
+		assert.equal(shown.kind, "listed");
+		assert.deepEqual(shown.kind === "listed" ? shown.infos.map((info) => info.model) : [], ["glm-5.3-flash"]);
+		assert.deepEqual(
+			saved.map((entry) => entry.token),
+			["token-a", "token-b"],
+		);
+	} finally {
+		models.close();
+	}
+});

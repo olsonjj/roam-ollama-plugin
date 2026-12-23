@@ -103,9 +103,9 @@ export default defineFacet((host, self) => {
 			const secrets = self.get(Secrets, {});
 			const offered = self.get(OllamaOffered, { provider });
 			// A request's key read also says what it found: a key gone since the last check flips the status at once.
-			const key = keyOf(secrets, provider, (state) => {
+			const key = keyOf(secrets, provider, (state, token) => {
 				// Server-internal state: no caller's admission is needed to note it.
-				void offered.noteKeyState({ state }, BACKGROUND_CONTEXT).catch(() => undefined);
+				void offered.noteKeyState({ token, state }, BACKGROUND_CONTEXT).catch(() => undefined);
 			});
 			const promptCache = PromptCacheValue.at(self, provider);
 			const row = self.liveQuery(store.tokens.one, { provider }, { first: 1 });

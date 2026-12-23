@@ -21,15 +21,15 @@ function problemOf(error: unknown): Problem {
 	return error.details as Problem;
 }
 
-test("a usable key is read and reported", async () => {
-	const states: KeyState[] = [];
+test("a usable key is read and reported with its token", async () => {
+	const seen: [KeyState, string][] = [];
 	const read = keyOf(
 		secretsWith(async () => new TextEncoder().encode(JSON.stringify({ type: "api_key", key: "sk-test" }))),
 		PROVIDER,
-		(state) => states.push(state),
+		(state, token) => seen.push([state, token]),
 	);
 	assert.equal(await read("token", {} as Context), "sk-test");
-	assert.deepEqual(states, ["usable"]);
+	assert.deepEqual(seen, [["usable", "token"]]);
 });
 
 test("a vault failing now is retryable, not a key gone", async () => {

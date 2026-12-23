@@ -16,6 +16,7 @@ import { CredentialSignIns } from "@earendil-works/pi-roam/v1/server/auth";
 import { Secrets } from "@earendil-works/pi-roam/v1/server/secrets";
 import { owner, type TestServer, testServer, within } from "@earendil-works/pi-roam/v1/testing";
 import { ModelsKind } from "../contract.ts";
+import { OllamaOffered } from "../models.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const realFetch = globalThis.fetch;
@@ -79,8 +80,12 @@ it("makes the provider with a person's sign-in, keeps the key, and authorizes wi
 			ctx,
 		);
 		const provider = await ctx.get(ModelsKind.contract, { workspace: pi, thing });
+		const offered = await ctx.get(OllamaOffered, { provider: thing });
 		const answer = await provider.authorize!({}, ctx);
 		await until(provider.info, (info) => info.status === "signedIn", within("the provider's status", ctx));
+		// A late answer for another token must not overwrite the key's state.
+		await offered.noteKeyState({ token: "a-token-this-provider-never-had", state: "missing" }, ctx);
+		assert.equal(provider.info.value.status, "signedIn");
 		// The secret gone out from under the token row: a request's own key read says so, without a refresh.
 		const secrets = await ctx.get(Secrets, {});
 		await secrets.keepOnly({ thing }, ctx);

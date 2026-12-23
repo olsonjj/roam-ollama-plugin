@@ -9,6 +9,40 @@ import type { SavedCatalog } from "./store.ts";
 /** How long a fetched catalog serves every provider before a check fetches again. */
 export const CATALOG_FRESH_MS = 4 * 60 * 60 * 1000;
 
+/** How long one shared fetch runs, whoever asked for it: the callers' own signals only end their waiting. */
+const FETCH_BUDGET_MS = 30_000;
+
+/** The reason `signal` ended (`AbortSignal.reason`, or a plain error where a platform gives none). */
+function abortReason(signal: AbortSignal): unknown {
+	return signal.reason ?? new Error("The request was aborted.");
+}
+
+/**
+ * `promise`, settled for a caller whose `signal` ends first: the shared fetch keeps running for the other callers.
+ * The caller's own wait ends; the work does not.
+ */
+function waitFor<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+	if (signal === undefined) return promise;
+	if (signal.aborted) return Promise.reject(abortReason(signal));
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => {
+			signal.removeEventListener("abort", onAbort);
+			reject(abortReason(signal));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error: unknown) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
 /** The catalog as fetched from ollama.com with one key. */
 export type CatalogFetch = (key: string, signal: AbortSignal | undefined) => Promise<SavedCatalog>;
 
@@ -58,11 +92,18 @@ export class SharedCatalogCache implements SharedCatalog {
 
 	/** The shared catalog, fetched with `key` when stale (or whenever `force` is set); one fetch at a time. */
 	async fetch(key: string, signal: AbortSignal | undefined, force = false): Promise<SavedCatalog> {
+		if (signal?.aborted === true) throw abortReason(signal);
 		if (!force && this.#current !== null && Date.now() - this.#current.checkedAt < CATALOG_FRESH_MS) {
 			return this.#current;
 		}
-		if (this.#inflight !== null) return this.#inflight;
-		const run = this.#fetch(key, signal)
+		// The request has its own lifetime: a caller's abort ends its wait, not the other providers' refresh.
+		const run = this.#inflight ?? this.#start(key);
+		return waitFor(run, signal);
+	}
+
+	/** Starts the one shared fetch with a lifetime of its own. */
+	#start(key: string): Promise<SavedCatalog> {
+		const run = this.#fetch(key, AbortSignal.timeout(FETCH_BUDGET_MS))
 			.then((snapshot) => {
 				// Two fetches in one millisecond are still two catalogs: keep their times in order.
 				const at = Math.max(snapshot.checkedAt, (this.#current?.checkedAt ?? -1) + 1);

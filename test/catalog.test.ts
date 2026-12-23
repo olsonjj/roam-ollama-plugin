@@ -7,7 +7,7 @@ import type { Context, Writable } from "@earendil-works/pi-roam/v1";
 import { assembleModel, buildCompat, fetchCatalog, fetchModelIds, isChatModel } from "../catalog-fetch.ts";
 import { type CatalogOps, OllamaCloudModels, type Shown } from "../models.ts";
 import { SharedCatalogCache } from "../shared-catalog.ts";
-import type { CatalogRow } from "../store.ts";
+import type { CatalogRow, SavedCatalog } from "../store.ts";
 
 const LIST_URL = "https://ollama.com/v1/models";
 /** `fetch` stubbed to one `LIST_URL` answer and per-model `SHOW_URL` answers keyed by the model asked. */
@@ -286,4 +286,66 @@ test("providers share one catalog fetch, and a refresh updates them all", async 
 		a.close();
 		b.close();
 	}
+});
+test("a refresh waits for its save, and a failed save is retried", async () => {
+	let releaseSave: (() => void) | undefined;
+	const gate = new Promise<void>((resolve) => {
+		releaseSave = resolve;
+	});
+	let saves = 0;
+	const shared = new SharedCatalogCache(async () => ({
+		models: [assembleModel("glm-5.3-flash", { capabilities: ["tools"] })],
+		checkedAt: 1,
+	}));
+	const ops: CatalogOps = {
+		catalogNow: async () => null,
+		keyOf: async () => "sk-test",
+		saveCatalog: async () => {
+			saves++;
+			if (saves === 1) {
+				await gate;
+				throw new Error("the disk was full");
+			}
+		},
+		shared,
+	};
+	const models = new OllamaCloudModels(ops, shownCell());
+	try {
+		await models.follow("token", {} as Context);
+		let settled = false;
+		const checking = models.check({} as Context).then(() => {
+			settled = true;
+		});
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(settled, false, "the check waits for its save");
+		releaseSave?.();
+		await checking;
+		assert.equal(saves, 1);
+		// The same snapshot is still the shared one: the failed save is retried, not skipped.
+		const again = await models.check({} as Context);
+		assert.equal(again.kind, "done");
+		assert.equal(saves, 2);
+	} finally {
+		models.close();
+	}
+});
+
+test("one provider stopping its wait does not cancel the shared fetch", async () => {
+	let resolveFetch: ((snapshot: SavedCatalog) => void) | undefined;
+	let seenSignal: AbortSignal | undefined;
+	const shared = new SharedCatalogCache((_key, signal) => {
+		seenSignal = signal;
+		return new Promise<SavedCatalog>((resolve) => {
+			resolveFetch = resolve;
+		});
+	});
+	const first = new AbortController();
+	const waiting = shared.fetch("sk-a", first.signal);
+	const healthy = shared.fetch("sk-b", undefined);
+	first.abort();
+	await assert.rejects(waiting);
+	assert.equal(seenSignal?.aborted, false, "the shared request keeps its own lifetime");
+	const snapshot: SavedCatalog = { models: [], checkedAt: 1 };
+	resolveFetch?.(snapshot);
+	assert.deepEqual(await healthy, snapshot);
 });

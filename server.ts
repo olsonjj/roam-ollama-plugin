@@ -3,6 +3,7 @@
 // Secrets under the thing, and out at the one use of each request or fetch (models.ts).
 
 import {
+	BACKGROUND_CONTEXT,
 	type Ctx,
 	defineFacet,
 	invalid,
@@ -102,8 +103,9 @@ export default defineFacet((host, self) => {
 			const secrets = self.get(Secrets, {});
 			const offered = self.get(OllamaOffered, { provider });
 			// A request's key read also says what it found: a key gone since the last check flips the status at once.
-			const key = keyOf(secrets, provider, (state, context) => {
-				void offered.noteKeyState({ state }, context).catch(() => undefined);
+			const key = keyOf(secrets, provider, (state) => {
+				// Server-internal state: no caller's admission is needed to note it.
+				void offered.noteKeyState({ state }, BACKGROUND_CONTEXT).catch(() => undefined);
 			});
 			const promptCache = PromptCacheValue.at(self, provider);
 			const row = self.liveQuery(store.tokens.one, { provider }, { first: 1 });

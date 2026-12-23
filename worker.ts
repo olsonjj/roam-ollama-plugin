@@ -7,7 +7,8 @@ import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { openAICompletionsApi, type ProviderStreams } from "@earendil-works/pi-roam/v1/worker";
 import { thingHarness } from "@earendil-works/pi-roam/v1/worker/harness";
 import { ModelProviderCode } from "@earendil-works/pi-roam/v1/worker/providers";
-import { ModelsKind, PROVIDER_NAME, PROVIDER_TYPE } from "./contract.ts";
+import { ModelsKind } from "./contract.ts";
+import { PROVIDER_NAME, PROVIDER_TYPE } from "./own.ts";
 
 /** The kind's request code, made at its first use and kept by its owner. */
 let code: Provider | undefined;

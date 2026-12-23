@@ -4,8 +4,8 @@
 // The key never appears in an error: the fetches are plain, and the messages carry statuses, never bodies.
 
 import type { Api, Model } from "@earendil-works/pi-roam/v1";
-import { OLLAMA_BASE, OLLAMA_V1, PROVIDER_TYPE } from "./contract.ts";
 import { resolveMaxTokens, resolvePrice } from "./generated.ts";
+import { OLLAMA_BASE, OLLAMA_V1, PROVIDER_TYPE } from "./own.ts";
 import { type LiveThinking, resolve as resolveThinkingLevelMap } from "./thinking-levels.ts";
 
 /** How long one fetch may take. */
@@ -166,7 +166,12 @@ async function fetchJsonWithTimeout(
 		// Only the status: a body may echo a header.
 		throw new Error(`Ollama Cloud answered ${response.status} ${response.statusText} for ${url}`);
 	}
-	return response.json();
+	try {
+		return await response.json();
+	} catch {
+		// A JSON parse error quotes a snippet of the body, which may echo a header or a key: fixed words only.
+		throw new Error(`Ollama Cloud answered a body that is not JSON for ${url}`);
+	}
 }
 
 /**

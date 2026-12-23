@@ -18,11 +18,13 @@ import {
 	type MessageData,
 	method,
 	obj,
+	oneOf,
 	type PiRoamPrincipal,
 	PluginError,
 	type Problem,
 	type Reference,
 	reportError,
+	type Static,
 	unknown,
 	type Writable,
 } from "@earendil-works/pi-roam/v1";
@@ -46,7 +48,7 @@ import {
 	typedModelInfo,
 	usableModels,
 } from "@earendil-works/pi-roam/v1/server/providers";
-import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
+import { Secrets, valueUnavailable, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { FETCH_TIMEOUT_MS, fetchCatalog, fetchModelIds } from "./catalog-fetch.ts";
 import { ModelsKind } from "./contract.ts";
 import { messages } from "./messages.ts";
@@ -61,6 +63,12 @@ const RETRY_MS = 15 * 60 * 1000;
 
 /** How long a check has from its key on, its saves included. */
 const BUDGET_MS = 30_000;
+
+/** What the kind knows of its key: not read yet, read, gone for good, or unreadable for now. */
+export const KeyState = oneOf("unknown", "usable", "missing", "unavailable");
+
+/** What the kind knows of its key (see `KeyState`). */
+export type KeyState = Static<typeof KeyState>;
 
 /** What the models are for a model provider thing now (`shown`). */
 export type Shown =
@@ -118,6 +126,8 @@ export type CatalogOps = {
 	readonly keyOf: (token: string, context: Context) => Promise<string>;
 	/** The saved catalog copy set, bound to the `token` the fetch used. */
 	readonly saveCatalog: (token: string, catalog: SavedCatalog, context: Context) => Promise<void>;
+	/** What a read of the key found (`unknown` while no token is followed). */
+	readonly keyState?: (state: KeyState) => void;
 };
 
 /** An error saying `message`, with `details` ("": none), as the kind's members refuse. */
@@ -135,30 +145,49 @@ function wordsOf(error: unknown): string {
 	return (error instanceof Error ? error.message : String(error)).trim();
 }
 
-/** The stored credential as its plain key (pi-ai's API key credential), the bytes zeroed before the key is kept. */
+/** A stored credential that is not one this plugin can use (its bytes never reach an error). */
+class UnusableKey extends Error {}
+
+/**
+ * The stored credential as its plain key (pi-ai's API key credential). The vault's bytes are zeroed by `withSecret`;
+ * the decoded string cannot be, so it lives only as long as its caller keeps it.
+ */
 function decodeKey(value: Uint8Array): string {
-	const credential = JSON.parse(new TextDecoder().decode(value)) as unknown;
-	if (typeof credential !== "object" || credential === null) throw new Error("the stored credential is not one");
-	const at = credential as { readonly type?: unknown; readonly key?: unknown };
-	if (at.type !== "api_key" || typeof at.key !== "string" || at.key === "") {
-		throw new Error("the stored key is not one this Pi can use");
+	let credential: unknown;
+	try {
+		credential = JSON.parse(new TextDecoder().decode(value));
+	} catch {
+		throw new UnusableKey();
 	}
+	if (typeof credential !== "object" || credential === null) throw new UnusableKey();
+	const at = credential as { readonly type?: unknown; readonly key?: unknown };
+	if (at.type !== "api_key" || typeof at.key !== "string" || at.key === "") throw new UnusableKey();
 	return at.key;
 }
 
 /**
  * The kind's key read from Secrets: its credential's plain key, for the requests' Bearer (and never for a log, a page
- * or an error). Unreadable in any way: refused as `keyGone`, a sign-in again to say.
+ * or an error). Reports its state through `onState`: `usable`, `missing` (gone, damaged or not a key: a sign-in again)
+ * or `unavailable` (the vault failed now: a retry).
  */
 export function keyOf(
 	secrets: Reference<typeof Secrets>,
 	provider: ProviderId,
+	onState?: (state: KeyState) => void,
 ): (token: string, context: Context) => Promise<string> {
 	return async (token: string, context: Context) => {
 		try {
-			return await withSecret(secrets, { thing: provider, token }, decodeKey, context);
-		} catch {
-			throw ollamacloudError(messages.message("keyGone"), "");
+			const key = await withSecret(secrets, { thing: provider, token }, decodeKey, context);
+			onState?.("usable");
+			return key;
+		} catch (error: unknown) {
+			if (context.abortSignal?.aborted === true) throw error;
+			if (error instanceof UnusableKey || valueUnavailable(error)) {
+				onState?.("missing");
+				throw ollamacloudError(messages.message("keyGone"), "");
+			}
+			onState?.("unavailable");
+			throw ollamacloudError(messages.message("keyUnavailable"), "");
 		}
 	};
 }
@@ -218,6 +247,7 @@ export class OllamaCloudModels {
 		this.#runs = new AbortController();
 		if (this.#ended?.aborted === true) this.#runs.abort();
 		this.#shown.set(NO_SHOWN);
+		this.#catalog.keyState?.(token === null ? "missing" : "unknown");
 		if (token === null) {
 			this.#schedule.dueAt(Number.POSITIVE_INFINITY);
 			this.#schedule.pause();
@@ -314,6 +344,8 @@ export class OllamaCloudModels {
 			const models = usableModels(saved.catalog.models, "the saved list of an Ollama Cloud model provider");
 			this.#shown.set(listedOf(models, { kind: "refreshed", at: epochOf(saved.catalog.checkedAt) }));
 			this.#schedule.dueAt(saved.catalog.checkedAt + REFRESH_MS);
+			// The list may be months old and no check due: the status still needs to know whether the key is there.
+			await this.#catalog.keyOf(token, context).catch(() => undefined);
 		} catch (error: unknown) {
 			if (signal.aborted || isChordError(error, "released")) return;
 			reportError("john.ollamacloud: a model provider's saved Ollama Cloud models were not shown", error, context);
@@ -364,13 +396,14 @@ export class Queue {
  * no sign-in, and with its words when it fails). Server code of this plugin only.
  */
 export const OllamaOffered = ollamacloudPlugin.local("models-offered", {
-	version: 1,
+	version: 2,
 	params: { provider: ProviderId },
 	members: {
 		rows: ModelRows,
 		typed: arr(TypedModelInfo),
 		catalog: ModelCatalog,
 		refreshedAt: ModelsRefreshedAt,
+		keyState: KeyState,
 		definition: method(obj({ model: ModelId }), unknown()),
 		refresh: method(obj({})),
 	},
@@ -398,15 +431,17 @@ export function serveOllamaModels(host: FacetHost<PiRoamPrincipal>): void {
 		/** The credential's row watched, its token (or none) derived from it. */
 		const row = self.liveQuery(store.tokens.one, { provider }, { first: 1 });
 		const tokenOf = self.derive([row], ([{ rows }]): string | null => rows[0]?.token ?? null);
+		const shown = self.writable<Shown>(NO_SHOWN);
+		const keyState = self.writable<KeyState>("unknown");
 		/** `provider`'s saved catalog copy, read and written through the store's tables. */
 		const ops: CatalogOps = {
 			// The saved catalog copy with the token it was fetched with; the class says whether it is the token followed.
 			catalogNow: async (context) => await store.readCatalog({ provider }, context),
-			keyOf: keyOf(secrets, provider),
+			keyOf: keyOf(secrets, provider, (state) => keyState.set(state)),
 			saveCatalog: (token, catalog, context) =>
 				store.saveCatalog({ provider, token, catalog }, context).then(() => undefined),
+			keyState: (state) => keyState.set(state),
 		};
-		const shown = self.writable<Shown>(NO_SHOWN);
 		const models = new OllamaCloudModels(ops, shown);
 		self.open(
 			(ctx) => {
@@ -436,6 +471,7 @@ export function serveOllamaModels(host: FacetHost<PiRoamPrincipal>): void {
 				if (token === null) return NOT_REFRESHABLE;
 				return listedShownOf(now)?.refreshedAt ?? NOT_REFRESHED;
 			}),
+			keyState: self.derive([keyState], ([state]) => state),
 			definition: async ({ model }) => {
 				// Plain JSON (`modelDefinition` made it so; `unknown` in the schema).
 				const now = listedShownOf(models.shownNow());

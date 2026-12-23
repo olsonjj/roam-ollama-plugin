@@ -4,9 +4,9 @@ Ollama Cloud's models in Pi: one sign-in with your ollama.com API key, and the l
 
 ## What it does
 
-- **One sign-in.** Add an Ollama Cloud model provider with your ollama.com API key (ollama.com → Keys). The key is kept in this Pi's Secrets: it is readable by no page and no session, never logged, and used only for requests to ollama.com.
+- **One sign-in.** Add an Ollama Cloud model provider with your ollama.com API key (ollama.com → Keys). The key is kept in this Pi's Secrets: it is never sent to a page, never logged, and used only for requests to ollama.com.
 - **The live catalog.** The model list comes from ollama.com's `/v1/models`, and each model's capabilities and context length from `/api/show`. Only models that can carry a Pi conversation (the tools capability) are offered, so embedding and image-only models are left out.
-- **The right metadata.** models.dev's pricing and output limits are baked in for the models it knows; capabilities, context length and thinking levels come live from `/api/show`, with the verified reasoning table as a fallback where the field is absent, and live probing overriding the field where a model can't turn thinking off. A model the tables don't know keeps conservative defaults (no cost, 32k output, standard thinking levels) instead of disappearing.
+- **The right metadata.** models.dev's pricing and output limits are baked in for the models it knows and their `:tag` variants; capabilities, context length and thinking levels come live from `/api/show`, with the verified reasoning table as a fallback where the field is absent, and live probing overriding the field where a model can't turn thinking off. A model the tables don't know keeps conservative defaults (no cost, 32k output, standard thinking levels) instead of disappearing.
 - **Kept current.** The list is saved, so a restart shows it at once. A check runs when the saved list is more than four hours old (and then every four hours), a failed check retries after 15 minutes, and **Refresh models** on the provider's page checks now.
 - **Built for Ollama Cloud's API.** Requests go to `https://ollama.com/v1` through pi-ai's OpenAI-compatible request code, with the provider's supported flags set explicitly.
 
@@ -51,7 +51,7 @@ npm run test:page
 ## Layout
 
 - `plugin.json`, `plugin.ts` — the plugin's identity and the names it makes.
-- `contract.ts` — the `Ollama Cloud` model provider kind under `pi.providers.model-provider`.
+- `contract.ts` — the `Ollama Cloud` model provider kind under `pi.providers.model-provider`; `own.ts` — the provider id, name and addresses the facets share.
 - `flow.ts` — its sign-in flow: one method, a typed API key.
 - `server.ts` — the kind's server object, its key's adoption into Secrets, its store and the model definitions.
 - `models.ts` — the catalog's fetching, saving, restoring and its schedule.

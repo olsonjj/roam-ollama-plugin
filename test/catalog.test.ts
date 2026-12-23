@@ -207,3 +207,15 @@ test("the clef families are never chat models here even when they carry tools", 
 	assert.equal(isChatModel("clef-flash:latest"), false);
 	assert.equal(isChatModel("glm-5.3-flash"), true);
 });
+test("a body that is not JSON is never quoted in the failure", async () => {
+	const global = globalThis as { fetch: typeof fetch };
+	global.fetch = (async () =>
+		new Response("<html>Authorization: Bearer sk-secret-123</html>", { status: 200 })) as typeof fetch;
+	await assert.rejects(fetchModelIds("sk-secret-123", 10_000, undefined), (error: unknown) => {
+		const message = error instanceof Error ? error.message : String(error);
+		assert.match(message, /not JSON/);
+		assert.equal(message.includes("sk-secret-123"), false);
+		assert.equal(message.includes("<html>"), false);
+		return true;
+	});
+});

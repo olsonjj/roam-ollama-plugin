@@ -3,7 +3,7 @@
 
 import type { InputOf } from "@earendil-works/pi-roam/v1";
 import { type AttemptId, type FlowName, flowOf } from "@earendil-works/pi-roam/v1/auth";
-import { type MakeProps, useMakeState, useMessages } from "@earendil-works/pi-roam/v1/web";
+import { type MakeProps, RowNote, useMakeState, useMessages } from "@earendil-works/pi-roam/v1/web";
 import { SignInForm, SignInResume } from "@earendil-works/pi-roam/v1/web/auth";
 import { type ComponentType, useState } from "react";
 import { ModelsKind } from "./contract.ts";
@@ -24,6 +24,7 @@ export function modelsMake(flow: FlowName): ComponentType<MakeProps<InputOf<type
 		);
 		return (
 			<div data-ollamacloud-make={blocked ? "blocked" : ""} inert={blocked}>
+				<RowNote>{t("keyPrompt")}</RowNote>
 				<SignInResume value="started-here">
 					<SignInForm
 						flow={flow}

@@ -6,7 +6,7 @@
 import type { Api, Model } from "@earendil-works/pi-roam/v1";
 import { OLLAMA_BASE, OLLAMA_V1, PROVIDER_TYPE } from "./contract.ts";
 import { resolveMaxTokens, resolvePrice } from "./generated.ts";
-import { resolve as resolveThinkingLevelMap } from "./thinking-levels.ts";
+import { type LiveThinking, resolve as resolveThinkingLevelMap } from "./thinking-levels.ts";
 
 /** How long one fetch may take. */
 export const FETCH_TIMEOUT_MS = 10_000;
@@ -17,25 +17,19 @@ const CONCURRENCY = 8;
 /** The context window a model with none reported keeps (conservative). */
 const DEFAULT_CONTEXT_LENGTH = 32768;
 
-/** What POST /api/show says a model thinks with: its accepted levels (booleans and effort names) and default. */
-export interface OllamaThinking {
-	values: readonly (boolean | string)[];
-	default?: boolean | string;
-}
-
 /** What POST /api/show answers for one model (what of it is read). */
 export interface OllamaShowResponse {
 	model_info?: Record<string, unknown> | null;
 	capabilities: string[];
-	thinking?: OllamaThinking | null;
+	thinking?: LiveThinking | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** The `thinking` part of an answer (see `OllamaThinking`): absent, null, or a values list with its default. */
-function isOllamaThinking(value: unknown): value is OllamaThinking {
+/** The `thinking` part of an answer (see `LiveThinking`): absent, null, or a values list with its default. */
+function isOllamaThinking(value: unknown): value is LiveThinking {
 	if (!isRecord(value) || !Array.isArray(value.values)) return false;
 	if (!value.values.every((level) => typeof level === "boolean" || typeof level === "string")) return false;
 	return value.default === undefined || typeof value.default === "boolean" || typeof value.default === "string";

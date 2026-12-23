@@ -1,8 +1,8 @@
 // Thinking-level mapping for Ollama Cloud models. The live source is /api/show's `thinking` object: its
 // `values` (booleans, and effort names where the model takes them) and `default`. The models.dev table baked
-// into `generated.ts` is an override where it has verified per-model options, from the pi-ollama-cloud
-// extension's probing, and the probe results that a model can't turn thinking off (`hidesOff`) are applied on
-// top of both. A model with neither a live `thinking` field nor a table entry keeps `DEFAULT`, conservative.
+// into `generated.ts` is the fallback where the field is absent, from the pi-ollama-cloud extension's probing,
+// and the probe results that a model can't turn thinking off (`hidesOff`) are applied on top of both. A model
+// with neither a live `thinking` field nor a table entry keeps `DEFAULT`, conservative.
 // A `null` level is hidden in pickers; a level's value is the `reasoning_effort` sent. Ollama's
 // OpenAI-compatible API maps "none" to a boolean model's `false` and its compatibility efforts to `true`
 // (docs.ollama.com/api/openai-compatibility), so a toggle's one level sends "medium", and off sends "none".
@@ -136,8 +136,8 @@ function tableOptions(id: string): readonly ModelsDevReasoningOption[] | undefin
 
 /**
  * The thinking level map for model `id` with `capabilities` and its `/api/show` `thinking` (`undefined` for a
- * model that doesn't think). The table's verified options win where they exist; else the live `thinking.values`
- * make the map; else (no table entry, no live field) `DEFAULT`.
+ * model that doesn't think). The live `thinking.values` make the map where the field is there; the table's
+ * verified options are the fallback where it is absent; with neither, `DEFAULT`.
  */
 export function resolve(
 	id: string,
@@ -145,8 +145,8 @@ export function resolve(
 	thinking?: LiveThinking | null,
 ): ThinkingLevelMap | undefined {
 	if (!capabilities.includes("thinking")) return undefined;
+	if (thinking !== undefined && thinking !== null) return buildLiveMap(thinking, id);
 	const options = tableOptions(id);
 	if (options !== undefined) return buildMap(options, id);
-	if (thinking !== undefined && thinking !== null) return buildLiveMap(thinking, id);
 	return applyOffRestriction(id, DEFAULT);
 }

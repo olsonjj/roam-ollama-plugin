@@ -143,7 +143,7 @@ test("a live model with no false value has no off level", () => {
 	});
 });
 
-test("a table entry overrides the live values where one exists", () => {
+test("live values take precedence over the table where both exist", () => {
 	const map = resolve("kimi-k3", ["thinking", "tools"], {
 		values: [false, "low", "medium", "high", "max"],
 		default: "max",
@@ -151,8 +151,27 @@ test("a table entry overrides the live values where one exists", () => {
 	assert.ok(map);
 	assert.deepEqual(
 		["off", "minimal", "low", "medium", "high", "xhigh"].map((key) => map[key as keyof ThinkingLevelMap]),
-		["none", null, "low", null, "high", "max"],
+		["none", null, "low", "medium", "high", "max"],
 	);
+});
+
+test("the live field restores a level the table hid (deepseek-v4-pro:0813's shape)", () => {
+	const map = resolve("deepseek-v4-pro:0813", ["thinking", "tools"], {
+		values: [false, "low", "high", "max"],
+		default: "low",
+	});
+	assert.ok(map);
+	assert.equal(map.low, "low");
+	assert.equal(map.medium, null);
+	assert.equal(map.high, "high");
+	assert.equal(map.xhigh, "max");
+});
+
+test("the can't-turn-off probe overrides a live false for minimax-m2.7", () => {
+	const map = resolve("minimax-m2.7", ["thinking", "tools"], { values: [false, true], default: true });
+	assert.ok(map);
+	assert.equal(map.off, null);
+	assert.equal(map.medium, "medium");
 });
 
 test("the can't-turn-off probe overrides a live false for a new gpt-oss variant", () => {

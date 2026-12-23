@@ -71,6 +71,8 @@ export type Shown =
 			readonly typed: TypedModelInfo[];
 			readonly definitions: ReadonlyMap<string, JsonValue>;
 			readonly refreshedAt: ModelsRefreshedAt;
+			/** The last check's failure while this good list stays shown (`null`: the last check was good). */
+			readonly failure: ModelCatalog | null;
 	  }
 	| { readonly kind: "failed"; readonly catalog: ModelCatalog };
 
@@ -174,7 +176,7 @@ function listedOf(models: readonly AnyModel[], refreshedAt: ModelsRefreshedAt): 
 			typed.push(typedModelInfo(model));
 		}
 	}
-	return { kind: "listed", infos, typed, definitions, refreshedAt };
+	return { kind: "listed", infos, typed, definitions, refreshedAt, failure: null };
 }
 
 /** The saved list of a model provider's Ollama Cloud models as shown (`null`: none). */
@@ -265,10 +267,15 @@ export class OllamaCloudModels {
 				if (stopped.aborted) return SUPERSEDED;
 				// The key never reaches a message: the fetches answer in words of their own.
 				const words = wordsOf(error);
-				this.#shown.set({
+				const failure: ModelCatalog = {
 					kind: "failed",
-					catalog: { kind: "failed", message: providersMessages.message("refreshFailed"), details: words },
-				});
+					message: providersMessages.message("refreshFailed"),
+					details: words,
+				};
+				// A good list stays listed (and its definitions readable): the failure is carried beside it, so a
+				// transient detail loss never hides the models whose details were already fetched.
+				const last = listedShownOf(this.#shown.value);
+				this.#shown.set(last === null ? { kind: "failed", catalog: failure } : { ...last, failure });
 				this.#schedule.dueIn(RETRY_MS);
 				return { kind: "failed", reason: words };
 			}
@@ -419,11 +426,12 @@ export function serveOllamaModels(host: FacetHost<PiRoamPrincipal>): void {
 				self.derive(sources, ([_token, now]) => (now.kind === "listed" ? now.infos : NO_MODELS)),
 			),
 			typed: self.derive(sources, ([_token, now]) => (now.kind === "listed" ? now.typed : NO_TYPED)),
-			catalog: self.derive(
-				sources,
-				([token, now]): ModelCatalog =>
-					token === null || now.kind === "none" ? LISTED : now.kind === "failed" ? now.catalog : LISTED,
-			),
+			catalog: self.derive(sources, ([token, now]): ModelCatalog => {
+				if (token === null || now.kind === "none") return LISTED;
+				if (now.kind === "failed") return now.catalog;
+				// The good list is still shown; the failure goes to Settings (and the status line).
+				return now.failure ?? LISTED;
+			}),
 			refreshedAt: self.derive(sources, ([token, now]): ModelsRefreshedAt => {
 				if (token === null) return NOT_REFRESHABLE;
 				return listedShownOf(now)?.refreshedAt ?? NOT_REFRESHED;

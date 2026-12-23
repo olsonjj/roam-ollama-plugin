@@ -4,8 +4,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Context, Writable } from "@earendil-works/pi-roam/v1";
-import { buildCompat, fetchCatalog, fetchModelIds, isChatModel } from "../catalog-fetch.ts";
+import { assembleModel, buildCompat, fetchCatalog, fetchModelIds, isChatModel } from "../catalog-fetch.ts";
 import { type CatalogOps, OllamaCloudModels, type Shown } from "../models.ts";
+import type { CatalogRow } from "../store.ts";
 
 const LIST_URL = "https://ollama.com/v1/models";
 /** `fetch` stubbed to one `LIST_URL` answer and per-model `SHOW_URL` answers keyed by the model asked. */
@@ -108,13 +109,28 @@ function shownCell(): Writable<Shown> {
 	return cell as unknown as Writable<Shown>;
 }
 
-/** A check's ops with no saved catalog, a key, and the saves recorded. */
-function checkOps(saved: Parameters<CatalogOps["saveCatalog"]>[1][]): CatalogOps {
+/** A check's ops with the saved catalog `stored` (none), a key, and the saves recorded. */
+function checkOps(saved: Parameters<CatalogOps["saveCatalog"]>[1][], stored: CatalogRow | null = null): CatalogOps {
 	return {
-		catalogNow: async () => null,
+		catalogNow: async () => stored,
 		keyOf: async () => "sk-test",
 		saveCatalog: async (_token, catalog) => {
 			saved.push(catalog);
+		},
+	};
+}
+
+/** A saved catalog of two models, checked at `checkedAt`. */
+function storedCatalog(checkedAt: number): CatalogRow {
+	return {
+		provider: "provider" as CatalogRow["provider"],
+		token: "token",
+		catalog: {
+			models: [
+				assembleModel("glm-5.3-flash", { capabilities: ["tools"] }),
+				assembleModel("llama4:latest", { capabilities: ["tools"] }),
+			],
+			checkedAt,
 		},
 	};
 }
@@ -158,6 +174,32 @@ test("a check with a lost detail is failed, not saved as a complete catalog", as
 	assert.equal(saved.length, 0, "the surviving models are not saved over the last good list");
 	assert.match(outcome.kind === "failed" ? outcome.reason : "", /1 of Ollama Cloud's models/);
 	assert.equal(models.shownNow().kind, "failed");
+});
+
+test("a partial check keeps the last good list shown, with its refresh time", async () => {
+	const stored = storedCatalog(1_700_000_000_000);
+	stubFetch(
+		["glm-5.3-flash", "llama4:latest"],
+		new Map<string, unknown>([["glm-5.3-flash", { capabilities: ["tools"] }]]),
+	);
+	const saved: Parameters<CatalogOps["saveCatalog"]>[1][] = [];
+	const models = new OllamaCloudModels(checkOps(saved, stored), shownCell());
+	await models.follow("token", {} as Context);
+	const before = models.shownNow();
+	assert.equal(before.kind, "listed");
+	const outcome = await models.check({} as Context);
+	assert.equal(outcome.kind, "failed");
+	assert.equal(saved.length, 0, "the lost detail does not replace the good saved catalog");
+	const after = models.shownNow();
+	assert.equal(after.kind, "listed");
+	if (after.kind === "listed") {
+		assert.deepEqual(
+			after.infos.map((info) => info.model),
+			["glm-5.3-flash", "llama4:latest"],
+		);
+		assert.deepEqual(after.refreshedAt, before.kind === "listed" ? before.refreshedAt : undefined);
+		assert.equal(after.failure?.kind, "failed");
+	}
 });
 
 test("the clef families are never chat models here even when they carry tools", () => {

@@ -1,10 +1,11 @@
-// Thinking-level mapping for Ollama Cloud models, from the pi-ollama-cloud extension's probing (its
-// scripts/generate-reasoning.ts table, `reasoning.generated.ts`): models.dev's `reasoning_options` for the
-// ollama-cloud provider, mapped onto pi's levels. The API exposes only a `thinking` capability plus a global
-// effort vocabulary, so the per-model support comes from the table; a model with no entry keeps the defaults
-// (`DEFAULT`, conservative). A `null` level is hidden in pickers; a level's value is the `reasoning_effort`
-// sent. Every value here is one the live API accepted (probed 2026-09-11 across gpt-oss, deepseek-v4, glm,
-// minimax and qwen thinking models).
+// Thinking-level mapping for Ollama Cloud models. The live source is /api/show's `thinking` object: its
+// `values` (booleans, and effort names where the model takes them) and `default`. The models.dev table baked
+// into `generated.ts` is the fallback where the field is absent, from the pi-ollama-cloud extension's probing,
+// and the probe results that a model can't turn thinking off (`hidesOff`) are applied on top of both. A model
+// with neither a live `thinking` field nor a table entry keeps `DEFAULT`, conservative.
+// A `null` level is hidden in pickers; a level's value is the `reasoning_effort` sent. Ollama's
+// OpenAI-compatible API maps "none" to a boolean model's `false` and its compatibility efforts to `true`
+// (docs.ollama.com/api/openai-compatibility), so a toggle's one level sends "medium", and off sends "none".
 
 import { MODEL_REASONING_OPTIONS, type ModelsDevReasoningOption } from "./generated.ts";
 
@@ -18,7 +19,13 @@ export type ThinkingLevelMap = {
 	xhigh: string | null;
 };
 
-/** Default: off/low/medium/high/xhigh with minimal hidden. */
+/** `/api/show`'s `thinking` (what of it is read): its accepted levels and its default. */
+export type LiveThinking = {
+	values: readonly (boolean | string)[];
+	default?: boolean | string;
+};
+
+/** Default, for a model whose `/api/show` has no `thinking` field and no table entry: off/low/medium/high/xhigh. */
 export const DEFAULT: ThinkingLevelMap = {
 	off: "none",
 	minimal: null,
@@ -46,7 +53,7 @@ function applyOffRestriction(id: string, map: ThinkingLevelMap): ThinkingLevelMa
 }
 
 /**
- * A models.dev `effort` value onto the pi level key and the `reasoning_effort` to send. Ollama's top effort
+ * An effort value onto the pi level key and the `reasoning_effort` to send. Ollama's top effort
  * value is "max"; pi exposes it via the xhigh level, so "max" (and "xhigh"/"ultra") map to the xhigh key.
  */
 const EFFORT_TO_LEVEL: Record<string, { key: "minimal" | "low" | "medium" | "high" | "xhigh"; value: string }> = {
@@ -59,7 +66,7 @@ const EFFORT_TO_LEVEL: Record<string, { key: "minimal" | "low" | "medium" | "hig
 	ultra: { key: "xhigh", value: "ultra" },
 };
 
-/** A map from models.dev `reasoning_options` (see the file's head). */
+/** A map from models.dev `reasoning_options` (see the file's head): the table's override for a known model. */
 function buildMap(options: readonly ModelsDevReasoningOption[], id: string): ThinkingLevelMap {
 	const map: ThinkingLevelMap = {
 		off: hidesOff(id) ? null : "none",
@@ -81,22 +88,65 @@ function buildMap(options: readonly ModelsDevReasoningOption[], id: string): Thi
 	return map;
 }
 
+/**
+ * A map from `/api/show`'s `thinking.values` (see `LiveThinking`). `false` is off; `true` is the one level of
+ * a boolean-only model (sent as `"medium"`, which Ollama maps to true); an effort name is its level. A value
+ * the map doesn't know is left out.
+ */
+function buildLiveMap(thinking: LiveThinking, id: string): ThinkingLevelMap {
+	const map: ThinkingLevelMap = {
+		off: null,
+		minimal: null,
+		low: null,
+		medium: null,
+		high: null,
+		xhigh: null,
+	};
+	let toggled = false;
+	for (const value of thinking.values) {
+		if (value === false || value === "false") {
+			map.off = "none";
+		} else if (value === true || value === "true") {
+			toggled = true;
+		} else if (value === "none") {
+			map.off = "none";
+		} else if (typeof value === "string") {
+			const target = EFFORT_TO_LEVEL[value];
+			if (target !== undefined) map[target.key] = target.value;
+		}
+	}
+	if (toggled) map.medium = "medium";
+	return applyOffRestriction(id, map);
+}
+
 /** `MODEL_REASONING_OPTIONS[id]` with own properties only (an inherited "constructor" would crash `buildMap`). */
 function ownOptions(id: string): readonly ModelsDevReasoningOption[] | undefined {
 	return Object.hasOwn(MODEL_REASONING_OPTIONS, id) ? MODEL_REASONING_OPTIONS[id] : undefined;
 }
 
-/**
- * The thinking level map for model `id` with `capabilities` (its `/api/show` answer), `undefined` for a model
- * that doesn't think. The model id is looked up exact, then as a `:tag` family; a model with no entry, or one
- * with an empty entry (no verified options), keeps `DEFAULT`.
- */
-export function resolve(id: string, capabilities: readonly string[]): ThinkingLevelMap | undefined {
-	if (!capabilities.includes("thinking")) return undefined;
-	const colon = id.lastIndexOf(":");
+/** The table's options for `id`, exact first, then its `:tag` family; an empty entry is no override. */
+function tableOptions(id: string): readonly ModelsDevReasoningOption[] | undefined {
 	const exact = ownOptions(id);
-	const family = colon > 0 ? id.slice(0, colon) : "";
-	const options = exact ?? ownOptions(family);
-	if (options === undefined || options.length === 0) return applyOffRestriction(id, DEFAULT);
-	return buildMap(options, id);
+	if (exact !== undefined && exact.length > 0) return exact;
+	const colon = id.lastIndexOf(":");
+	if (colon <= 0) return undefined;
+	const family = ownOptions(id.slice(0, colon));
+	return family !== undefined && family.length > 0 ? family : undefined;
+}
+
+/**
+ * The thinking level map for model `id` with `capabilities` and its `/api/show` `thinking` (`undefined` for a
+ * model that doesn't think). The live `thinking.values` make the map where the field is there; the table's
+ * verified options are the fallback where it is absent; with neither, `DEFAULT`.
+ */
+export function resolve(
+	id: string,
+	capabilities: readonly string[],
+	thinking?: LiveThinking | null,
+): ThinkingLevelMap | undefined {
+	if (!capabilities.includes("thinking")) return undefined;
+	if (thinking !== undefined && thinking !== null) return buildLiveMap(thinking, id);
+	const options = tableOptions(id);
+	if (options !== undefined) return buildMap(options, id);
+	return applyOffRestriction(id, DEFAULT);
 }

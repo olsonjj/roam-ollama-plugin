@@ -1,5 +1,5 @@
-// The thinking levels a model's id and capabilities make: the table's exact and family entries, the defaults, the
-// hidden levels, and nothing for a model that doesn't think.
+// The thinking levels a model's id, capabilities and `/api/show` thinking make: the live values, the table's
+// exact and family overrides, the defaults, the hidden levels, and nothing for a model that doesn't think.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -88,4 +88,110 @@ test("only levels the map shows reach a picker", () => {
 	assert.deepEqual(shown(resolve("gemma4:31b", ["thinking", "tools"])!), ["off", "medium"]);
 	assert.deepEqual(shown(resolve("glm-5.3-flash", ["thinking", "tools"])!), ["off", "low", "high", "xhigh"]);
 	assert.deepEqual(shown(resolve("gpt-oss:20b", ["thinking", "tools"])!), ["low", "medium", "high"]);
+});
+test("live boolean values make a toggle: off and one level", () => {
+	const map = resolve("hy4", ["thinking", "tools"], { values: [false, true], default: true });
+	assert.deepEqual(map, {
+		off: "none",
+		minimal: null,
+		low: null,
+		medium: "medium",
+		high: null,
+		xhigh: null,
+	});
+});
+
+test("live boolean and effort values (nemotron-3.5-super's shape) make off and medium", () => {
+	const map = resolve("nemotron-3.5-super", ["thinking", "tools"], {
+		values: [false, true, "medium"],
+		default: true,
+	});
+	assert.deepEqual(map, {
+		off: "none",
+		minimal: null,
+		low: null,
+		medium: "medium",
+		high: null,
+		xhigh: null,
+	});
+});
+
+test("live effort values make their levels and hide the rest (glm-5.4's shape)", () => {
+	const map = resolve("glm-5.4", ["thinking", "tools"], {
+		values: [false, "low", "high", "max"],
+		default: "max",
+	});
+	assert.deepEqual(map, {
+		off: "none",
+		minimal: null,
+		low: "low",
+		medium: null,
+		high: "high",
+		xhigh: "max",
+	});
+});
+
+test("a live model with no false value has no off level", () => {
+	const map = resolve("future-model", ["thinking", "tools"], { values: ["low", "high"] });
+	assert.deepEqual(map, {
+		off: null,
+		minimal: null,
+		low: "low",
+		medium: null,
+		high: "high",
+		xhigh: null,
+	});
+});
+
+test("live values take precedence over the table where both exist", () => {
+	const map = resolve("kimi-k3", ["thinking", "tools"], {
+		values: [false, "low", "medium", "high", "max"],
+		default: "max",
+	});
+	assert.ok(map);
+	assert.deepEqual(
+		["off", "minimal", "low", "medium", "high", "xhigh"].map((key) => map[key as keyof ThinkingLevelMap]),
+		["none", null, "low", "medium", "high", "max"],
+	);
+});
+
+test("the live field restores a level the table hid (deepseek-v4-pro:0813's shape)", () => {
+	const map = resolve("deepseek-v4-pro:0813", ["thinking", "tools"], {
+		values: [false, "low", "high", "max"],
+		default: "low",
+	});
+	assert.ok(map);
+	assert.equal(map.low, "low");
+	assert.equal(map.medium, null);
+	assert.equal(map.high, "high");
+	assert.equal(map.xhigh, "max");
+});
+
+test("the can't-turn-off probe overrides a live false for minimax-m2.7", () => {
+	const map = resolve("minimax-m2.7", ["thinking", "tools"], { values: [false, true], default: true });
+	assert.ok(map);
+	assert.equal(map.off, null);
+	assert.equal(map.medium, "medium");
+});
+
+test("the can't-turn-off probe overrides a live false for a new gpt-oss variant", () => {
+	const map = resolve("gpt-oss:999b", ["thinking", "tools"], {
+		values: [false, "low", "medium", "high"],
+		default: "medium",
+	});
+	assert.ok(map);
+	assert.equal(map.off, null);
+	assert.equal(map.medium, "medium");
+});
+
+test("string boolean values are read as the booleans they stand for", () => {
+	const map = resolve("some-new-model", ["thinking", "tools"], { values: ["false", "true"] });
+	assert.deepEqual(map, {
+		off: "none",
+		minimal: null,
+		low: null,
+		medium: "medium",
+		high: null,
+		xhigh: null,
+	});
 });

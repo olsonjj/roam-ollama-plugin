@@ -30,6 +30,10 @@ The plugin requires Pi Roam's `pi.auth`, `pi.secrets`, `pi.sign-in` and `pi.prov
 
 Only a person makes the provider or replaces its key; an agent asks for one to be made.
 
+## Documentation
+
+Pi Roam's plugin documentation: [the plugin guide](https://github.com/earendil-works/pi/blob/main/apps/roam/docs/plugins.md) and [writing your own plugin](https://github.com/earendil-works/pi/blob/main/apps/roam/docs/writing-plugins.md).
+
 ## Develop
 
 Requires Node 26.15.1 or newer.

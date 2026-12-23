@@ -1,0 +1,435 @@
+// The models Ollama Cloud lists for a model provider thing, on the server (`OllamaOffered`): the saved list restored
+// at once (a restart shows it before any request), checked again when older than four hours, one check at a time, and
+// a check at once when the token changes to one the saved list wasn't fetched with. The key never enters this file
+// beyond a local: it is decoded at the fetch under `withSecret` and gone at once; a check's failure is fixed words and
+// the status line of the list itself, never a body.
+//
+// `OllamaOffered` goes live with its first list; a check cut at its save leaves the last list shown. A person's
+// Refresh runs to its end whether or not its caller still waits.
+
+import {
+	arr,
+	BACKGROUND_CONTEXT,
+	type Context,
+	epochOf,
+	type FacetHost,
+	isChordError,
+	type JsonValue,
+	type MessageData,
+	method,
+	obj,
+	type PiRoamPrincipal,
+	PluginError,
+	type Problem,
+	type Reference,
+	reportError,
+	unknown,
+	type Writable,
+} from "@earendil-works/pi-roam/v1";
+import {
+	ModelCatalog,
+	ModelId,
+	type ModelInfo,
+	ModelsRefreshedAt,
+	ProviderId,
+	messages as providersMessages,
+	TypedModelInfo,
+} from "@earendil-works/pi-roam/v1/providers";
+import { type AnyModel, isModelType } from "@earendil-works/pi-roam/v1/server";
+import {
+	CheckSchedule,
+	type ModelDefinitionSource,
+	ModelRows,
+	modelDefinition,
+	modelInfo,
+	modelRows,
+	typedModelInfo,
+	usableModels,
+} from "@earendil-works/pi-roam/v1/server/providers";
+import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
+import { FETCH_TIMEOUT_MS, fetchCatalog, fetchModelIds } from "./catalog-fetch.ts";
+import { ModelsKind } from "./contract.ts";
+import { messages } from "./messages.ts";
+import { ollamacloudPlugin } from "./plugin.ts";
+import { type CatalogRow, OllamaStore, type SavedCatalog } from "./store.ts";
+
+/** How long after a good check the next one is due. */
+const REFRESH_MS = 4 * 60 * 60 * 1000;
+
+/** How long after a failed check the next one is due. */
+const RETRY_MS = 15 * 60 * 1000;
+
+/** How long a check has from its key on, its saves included. */
+const BUDGET_MS = 30_000;
+
+/** What the models are for a model provider thing now (`shown`). */
+type Shown =
+	| { readonly kind: "none" }
+	| {
+			readonly kind: "listed";
+			readonly infos: ModelInfo[];
+			readonly typed: TypedModelInfo[];
+			readonly definitions: ReadonlyMap<string, JsonValue>;
+			readonly refreshedAt: ModelsRefreshedAt;
+	  }
+	| { readonly kind: "failed"; readonly catalog: ModelCatalog };
+
+/** No models offered (no sign-in yet, or not restored yet). Never changed. */
+const NO_SHOWN: Shown = { kind: "none" };
+
+/** No models. Never changed. */
+const NO_MODELS: ModelInfo[] = [];
+
+/** No image or classifier models. Never changed. */
+const NO_TYPED: TypedModelInfo[] = [];
+
+/** The models can be listed (the rows and the failures say whether any came). */
+const LISTED: ModelCatalog = { kind: "listed" };
+
+/** No sign-in: nothing refreshed, nothing to refresh. */
+const NOT_REFRESHABLE: ModelsRefreshedAt = { kind: "none" };
+
+/** Models, but no good fetch yet. */
+const NOT_REFRESHED: ModelsRefreshedAt = { kind: "never" };
+
+/** What a check came to: done, failed (its reason), superseded (the token changed, or the object ended), or nothing. */
+type CheckOutcome =
+	| { readonly kind: "done" }
+	| { readonly kind: "failed"; readonly reason: string }
+	| { readonly kind: "superseded" }
+	| { readonly kind: "signedOut" };
+
+/** A good check. */
+const DONE: CheckOutcome = { kind: "done" };
+
+/** A check cut by the token's change or the object's end. */
+const SUPERSEDED: CheckOutcome = { kind: "superseded" };
+
+/** Nothing to fetch with: the provider has no sign-in. */
+const SIGNED_OUT: CheckOutcome = { kind: "signedOut" };
+
+/** What the fetching of `provider`'s list needs of the served objects: its saved list, its key, the save. */
+type CatalogOps = {
+	/** The saved catalog copy with the token it was fetched with (`null`: none saved). */
+	readonly catalogNow: (context: Context) => Promise<CatalogRow | null>;
+	/** The key of the credential at `token`, decoded (thrown on: the key is not to be had). */
+	readonly keyOf: (token: string, context: Context) => Promise<string>;
+	/** The saved catalog copy set, bound to the `token` the fetch used. */
+	readonly saveCatalog: (token: string, catalog: SavedCatalog, context: Context) => Promise<void>;
+};
+
+/** An error saying `message`, with `details` ("": none), as the kind's members refuse. */
+function ollamacloudError(message: MessageData, details: string): PluginError {
+	const problem: Problem = { message, details };
+	return new PluginError(
+		ollamacloudPlugin.id("models"),
+		details === "" ? `ollama cloud: ${message.key}` : `ollama cloud: ${message.key}: ${details}`,
+		problem,
+	);
+}
+
+/** `error` as words for a status line's details. */
+function wordsOf(error: unknown): string {
+	return (error instanceof Error ? error.message : String(error)).trim();
+}
+
+/** The stored credential as its plain key (pi-ai's API key credential), the bytes zeroed before the key is kept. */
+function decodeKey(value: Uint8Array): string {
+	const credential = JSON.parse(new TextDecoder().decode(value)) as unknown;
+	if (typeof credential !== "object" || credential === null) throw new Error("the stored credential is not one");
+	const at = credential as { readonly type?: unknown; readonly key?: unknown };
+	if (at.type !== "api_key" || typeof at.key !== "string" || at.key === "") {
+		throw new Error("the stored key is not one this Pi can use");
+	}
+	return at.key;
+}
+
+/**
+ * The kind's key read from Secrets: its credential's plain key, for the requests' Bearer (and never for a log, a page
+ * or an error). Unreadable in any way: refused as `keyGone`, a sign-in again to say.
+ */
+export function keyOf(
+	secrets: Reference<typeof Secrets>,
+	provider: ProviderId,
+): (token: string, context: Context) => Promise<string> {
+	return async (token: string, context: Context) => {
+		try {
+			return await withSecret(secrets, { thing: provider, token }, decodeKey, context);
+		} catch {
+			throw ollamacloudError(messages.message("keyGone"), "");
+		}
+	};
+}
+
+/** The models of every type `models` lists, with when the list was fetched. */
+function listedOf(models: readonly AnyModel[], refreshedAt: ModelsRefreshedAt): Extract<Shown, { kind: "listed" }> {
+	const infos: ModelInfo[] = [];
+	const typed: TypedModelInfo[] = [];
+	const definitions = new Map<string, JsonValue>();
+	for (const model of models) {
+		if (isModelType(model, "chat")) {
+			infos.push(modelInfo(model));
+			definitions.set(model.id, modelDefinition(model));
+		} else if (isModelType(model, "image") || isModelType(model, "classifier")) {
+			typed.push(typedModelInfo(model));
+		}
+	}
+	return { kind: "listed", infos, typed, definitions, refreshedAt };
+}
+
+/** The saved list of a model provider's Ollama Cloud models as shown (`null`: none). */
+const listedShownOf = (shown: Shown): Extract<Shown, { kind: "listed" }> | null =>
+	shown.kind === "listed" ? shown : null;
+
+/** Runs the checks of one model provider thing one at a time, restoring and checking. */
+export class OllamaCloudModels {
+	readonly #catalog: CatalogOps;
+	readonly #shown: Writable<Shown>;
+	readonly #schedule = new CheckSchedule();
+	readonly #line = new Queue();
+	#followed: string | null = null;
+	#runs = new AbortController();
+	#ended: AbortSignal | undefined;
+
+	constructor(catalog: CatalogOps, shown: Writable<Shown>) {
+		this.#catalog = catalog;
+		this.#shown = shown;
+		// Not usable until `follow` says so.
+		this.#schedule.pause();
+	}
+
+	/** The models shown now (a member's plain read of them). */
+	shownNow(): Shown {
+		return this.#shown.value;
+	}
+
+	/**
+	 * Follows the credential's token (`null`: none): the shown list is the token's saved one when it was fetched with
+	 * this token, and a check comes when the list is older than it should be (at once with none, or another token's).
+	 * The same `token` again changes nothing; the first call always runs.
+	 */
+	async follow(token: string | null, context: Context): Promise<void> {
+		if (this.#followed === token) return;
+		this.#followed = token;
+		// The runs under way stop: the token followed is another now.
+		this.#runs.abort();
+		this.#runs = new AbortController();
+		if (this.#ended?.aborted === true) this.#runs.abort();
+		this.#shown.set(NO_SHOWN);
+		if (token === null) {
+			this.#schedule.dueAt(Number.POSITIVE_INFINITY);
+			this.#schedule.pause();
+			return;
+		}
+		this.#schedule.resume();
+		const signal = this.#runs.signal;
+		await this.#line.run(() => this.#restore(token, signal, context));
+	}
+
+	/** Stops the fetches under way, now and to come, once `ended` aborts (the object's end, before Chord drains). */
+	endsWith(ended: AbortSignal): void {
+		this.#ended = ended;
+		ended.addEventListener("abort", () => this.#runs.abort(), { once: true });
+	}
+
+	/** Checks whenever one is due, until `context` ends (the object's live routine); failures reported. */
+	async schedule(context: Context): Promise<void> {
+		await this.#schedule.run(async (run) => {
+			const outcome = await this.check(run);
+			run.abortSignal?.throwIfAborted();
+			if (outcome.kind === "failed") {
+				reportError(
+					"john.ollamacloud: a model provider's Ollama Cloud models were not refreshed",
+					outcome.reason,
+					run,
+				);
+			}
+		}, context);
+	}
+
+	/**
+	 * Checks now, after a run under way: the list fetched with the token followed and saved, bound to it. The token's
+	 * change or the object's end stops it; else it runs to its end, bounded by `BUDGET_MS`.
+	 */
+	check(context: Context): Promise<CheckOutcome> {
+		return this.#line.run(async () => {
+			const token = this.#followed;
+			if (token === null) return SIGNED_OUT;
+			const stopped =
+				context.abortSignal === undefined
+					? this.#runs.signal
+					: AbortSignal.any([this.#runs.signal, context.abortSignal]);
+			try {
+				await this.#fetchNow(token, stopped, context);
+			} catch (error: unknown) {
+				if (stopped.aborted) return SUPERSEDED;
+				// The key never reaches a message: the fetches answer in words of their own.
+				const words = wordsOf(error);
+				this.#shown.set({
+					kind: "failed",
+					catalog: { kind: "failed", message: providersMessages.message("refreshFailed"), details: words },
+				});
+				this.#schedule.dueIn(RETRY_MS);
+				return { kind: "failed", reason: words };
+			}
+			if (stopped.aborted) return SUPERSEDED;
+			this.#schedule.dueIn(REFRESH_MS);
+			return DONE;
+		});
+	}
+
+	/** A person's Refresh (its method's run): to its end under no caller's context, its outcome as its words. */
+	async refresh(): Promise<null> {
+		const outcome = await this.check(BACKGROUND_CONTEXT);
+		switch (outcome.kind) {
+			case "done":
+				return null;
+			case "signedOut":
+				throw ollamacloudError(messages.message("notSignedIn"), "");
+			case "superseded":
+				throw ollamacloudError(messages.message("signInAgain"), "");
+			case "failed":
+				// The providers plugin's words for any model provider's failed Refresh.
+				throw ollamacloudError(providersMessages.message("refreshFailed"), outcome.reason);
+		}
+	}
+
+	/** The saved list of the token followed shown again (no request), its next check set by its age. */
+	async #restore(token: string, signal: AbortSignal, context: Context): Promise<void> {
+		const saved = await this.#catalog.catalogNow(context);
+		if (signal.aborted) return;
+		// No list for the token followed (never fetched, or another token's): a check at once.
+		if (saved === null || saved.token !== token) {
+			this.#schedule.dueAt(0);
+			return;
+		}
+		try {
+			const models = usableModels(saved.catalog.models, "the saved list of an Ollama Cloud model provider");
+			this.#shown.set(listedOf(models, { kind: "refreshed", at: epochOf(saved.catalog.checkedAt) }));
+			this.#schedule.dueAt(saved.catalog.checkedAt + REFRESH_MS);
+		} catch (error: unknown) {
+			if (signal.aborted || isChordError(error, "released")) return;
+			reportError("john.ollamacloud: a model provider's saved Ollama Cloud models were not shown", error, context);
+			this.#shown.set({
+				kind: "failed",
+				catalog: { kind: "failed", message: messages.message("modelsUnlisted"), details: wordsOf(error) },
+			});
+			this.#schedule.dueIn(RETRY_MS);
+		}
+	}
+
+	/** The list fetched now with `token`, its save bound to it, and the shown list replaced. */
+	async #fetchNow(token: string, stopped: AbortSignal, context: Context): Promise<void> {
+		const deadline = AbortSignal.timeout(BUDGET_MS);
+		const signal = AbortSignal.any([stopped, deadline]);
+		const key = await this.#catalog.keyOf(token, context);
+		const ids = await fetchModelIds(key, FETCH_TIMEOUT_MS, signal);
+		const { models } = await fetchCatalog(ids, key, FETCH_TIMEOUT_MS, signal);
+		if (models.length === 0) {
+			throw new Error("The models listed at ollama.com here include no model Pi can use.");
+		}
+		await this.#catalog.saveCatalog(token, { models: [...models], checkedAt: Date.now() }, context);
+		this.#shown.set(listedOf(models, { kind: "refreshed", at: epochOf(Date.now()) }));
+	}
+}
+
+/** Runs work one at a time, in the order asked. */
+export class Queue {
+	#tail: Promise<unknown> = Promise.resolve();
+
+	/** Runs `fn` after every earlier run settled; its result, or its failure (which never stops a later run). */
+	run<T>(fn: () => Promise<T>): Promise<T> {
+		const run = this.#tail.then(fn, fn);
+		this.#tail = run.catch(() => undefined);
+		return run;
+	}
+}
+
+/**
+ * The models Ollama Cloud offers for a model provider thing now, on the server (`john.ollamacloud.models-offered`):
+ * their summaries (`rows`, the rows the kind's `models` list reads), whether they can be listed (`catalog`), when the
+ * live list was last fetched (`refreshedAt`: `none` without a sign-in, `never` before the first good fetch), one of
+ * them as its definition (plain JSON; `null`: not offered), and a fetch now (`refresh`, refused when the provider has
+ * no sign-in, and with its words when it fails). Server code of this plugin only.
+ */
+export const OllamaOffered = ollamacloudPlugin.local("models-offered", {
+	version: 1,
+	params: { provider: ProviderId },
+	members: {
+		rows: ModelRows,
+		typed: arr(TypedModelInfo),
+		catalog: ModelCatalog,
+		refreshedAt: ModelsRefreshedAt,
+		definition: method(obj({ model: ModelId }), unknown()),
+		refresh: method(obj({})),
+	},
+});
+
+/**
+ * The kind's model definitions (`ModelDefinitions`): model `model` of an Ollama Cloud model provider as offered now
+ * (`undefined`: not offered now), and its image and classifier models (none the list makes here).
+ */
+export const OLLAMA_MODEL_DEFINITIONS: ModelDefinitionSource = {
+	kind: ModelsKind.name,
+	definition: async (thing, model, ctx) => {
+		const offered = await ctx.get(OllamaOffered, { provider: thing });
+		// The definitions are plain JSON (`modelDefinition` made them so; `unknown` in the schema).
+		return ((await offered.definition({ model }, ctx)) ?? undefined) as JsonValue | undefined;
+	},
+	typed: async (thing, ctx) => (await ctx.get(OllamaOffered, { provider: thing })).typed.value,
+};
+
+/** Serves `OllamaOffered` on `host`: the fetching of each model provider thing's models, and what its members read. */
+export function serveOllamaModels(host: FacetHost<PiRoamPrincipal>): void {
+	host.serve(OllamaOffered, ({ provider }, self) => {
+		const store = self.get(OllamaStore, {});
+		const secrets = self.get(Secrets, {});
+		/** The credential's row watched, its token (or none) derived from it. */
+		const row = self.liveQuery(store.tokens.one, { provider }, { first: 1 });
+		const tokenOf = self.derive([row], ([{ rows }]): string | null => rows[0]?.token ?? null);
+		/** `provider`'s saved catalog copy, read and written through the store's tables. */
+		const ops: CatalogOps = {
+			// The saved catalog copy with the token it was fetched with; the class says whether it is the token followed.
+			catalogNow: async (context) => await store.readCatalog({ provider }, context),
+			keyOf: keyOf(secrets, provider),
+			saveCatalog: (token, catalog, context) =>
+				store.saveCatalog({ provider, token, catalog }, context).then(() => undefined),
+		};
+		const shown = self.writable<Shown>(NO_SHOWN);
+		const models = new OllamaCloudModels(ops, shown);
+		self.open(
+			(ctx) => {
+				// Aborted at the object's end, before Chord drains its work: a hanging check must not hold the drain.
+				if (ctx.abortSignal !== undefined) models.endsWith(ctx.abortSignal);
+				return models.follow(tokenOf.value, ctx);
+			},
+			() => {},
+		);
+		self.on(tokenOf, async ({ value }, ctx) => models.follow(value, ctx));
+		self.onLive((ctx) => models.schedule(ctx));
+		const sources = [tokenOf, shown] as const;
+		return {
+			// A token's change that keeps the list (the saved one restored) splices nothing: the rows are the same objects.
+			rows: modelRows(
+				self,
+				self.derive(sources, ([_token, now]) => (now.kind === "listed" ? now.infos : NO_MODELS)),
+			),
+			typed: self.derive(sources, ([_token, now]) => (now.kind === "listed" ? now.typed : NO_TYPED)),
+			catalog: self.derive(
+				sources,
+				([token, now]): ModelCatalog =>
+					token === null || now.kind === "none" ? LISTED : now.kind === "failed" ? now.catalog : LISTED,
+			),
+			refreshedAt: self.derive(sources, ([token, now]): ModelsRefreshedAt => {
+				if (token === null) return NOT_REFRESHABLE;
+				return listedShownOf(now)?.refreshedAt ?? NOT_REFRESHED;
+			}),
+			definition: async ({ model }) => {
+				// Plain JSON (`modelDefinition` made it so; `unknown` in the schema).
+				const now = listedShownOf(models.shownNow());
+				return (now?.definitions.get(model) ?? null) as JsonValue | null;
+			},
+			refresh: () => models.refresh(),
+		};
+	});
+}

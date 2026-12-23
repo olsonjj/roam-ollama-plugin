@@ -1,0 +1,9 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "john.ollamacloud",
+	"version": "0.1.0",
+	"title": "Ollama Cloud",
+	"description": "Ollama Cloud's models in Pi: one sign-in with your ollama.com API key, and the live model catalog from ollama.com.",
+	"icon": "cloud",
+	"requires": ["pi.auth", "pi.secrets", "pi.sign-in", "pi.providers"]
+}

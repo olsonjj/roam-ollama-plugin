@@ -8,6 +8,7 @@
 ### Changed
 
 - Live `thinking.values` from `/api/show` are authoritative; the verified reasoning table is the fallback where the field is absent.
+- Ollama Cloud provider things on one Pi share one live catalog and one network refresh per freshness window.
 
 ## [0.1.0]
 

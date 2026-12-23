@@ -18,10 +18,27 @@ import { owner, type TestServer, testServer, within } from "@earendil-works/pi-r
 import { ModelsKind } from "../contract.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const realFetch = globalThis.fetch;
 
 let t: TestServer;
 let copy: string;
 beforeEach(async () => {
+	// The server's checks reach ollama.com: answer them here, never the network, and let every other request through.
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		if (url === "https://ollama.com/v1/models") {
+			return new Response(JSON.stringify({ data: [{ id: "glm-5.3-flash" }] }), { status: 200 });
+		}
+		if (url === "https://ollama.com/api/show") {
+			return new Response(
+				JSON.stringify({ capabilities: ["tools", "thinking"], thinking: { values: [false, true], default: true } }),
+				{ status: 200 },
+			);
+		}
+		// An unstubbed ollama.com request must fail the test, never reach the network.
+		if (url.startsWith("https://ollama.com/")) throw new Error(`unstubbed request: ${url}`);
+		return realFetch(input, init);
+	}) as typeof fetch;
 	// The plugin as a source install holds it: no node_modules inside the plugin folder. (The test server discovers
 	// the folders around it, and a checkout's node_modules holds Pi Roam's own plugins, which must not be nested.)
 	copy = await mkdtemp(join(tmpdir(), "ollama-cloud-plugin-"));
@@ -33,6 +50,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
 	await t?.close(context);
+	globalThis.fetch = realFetch;
 	await rm(copy, { recursive: true, force: true });
 });
 
@@ -63,10 +81,10 @@ it("makes the provider with a person's sign-in, keeps the key, and authorizes wi
 		const provider = await ctx.get(ModelsKind.contract, { workspace: pi, thing });
 		const answer = await provider.authorize!({}, ctx);
 		await until(provider.info, (info) => info.status === "signedIn", within("the provider's status", ctx));
-		// The secret gone out from under the token row: the status says a sign-in again, not "signed in".
+		// The secret gone out from under the token row: a request's own key read says so, without a refresh.
 		const secrets = await ctx.get(Secrets, {});
 		await secrets.keepOnly({ thing }, ctx);
-		await assert.rejects(provider.refreshModels!({}, ctx));
+		await assert.rejects(provider.authorize!({}, ctx));
 		await until(
 			provider.info,
 			(info) => info.status === "signInAgain",

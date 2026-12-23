@@ -6,6 +6,7 @@ import { test } from "node:test";
 import type { Context, Writable } from "@earendil-works/pi-roam/v1";
 import { assembleModel, buildCompat, fetchCatalog, fetchModelIds, isChatModel } from "../catalog-fetch.ts";
 import { type CatalogOps, OllamaCloudModels, type Shown } from "../models.ts";
+import { SharedCatalogCache } from "../shared-catalog.ts";
 import type { CatalogRow } from "../store.ts";
 
 const LIST_URL = "https://ollama.com/v1/models";
@@ -110,13 +111,18 @@ function shownCell(): Writable<Shown> {
 }
 
 /** A check's ops with the saved catalog `stored` (none), a key, and the saves recorded. */
-function checkOps(saved: Parameters<CatalogOps["saveCatalog"]>[1][], stored: CatalogRow | null = null): CatalogOps {
+function checkOps(
+	saved: Parameters<CatalogOps["saveCatalog"]>[1][],
+	stored: CatalogRow | null = null,
+	shared: SharedCatalogCache = new SharedCatalogCache(),
+): CatalogOps {
 	return {
 		catalogNow: async () => stored,
 		keyOf: async () => "sk-test",
 		saveCatalog: async (_token, catalog) => {
 			saved.push(catalog);
 		},
+		shared,
 	};
 }
 
@@ -218,4 +224,66 @@ test("a body that is not JSON is never quoted in the failure", async () => {
 		assert.equal(message.includes("<html>"), false);
 		return true;
 	});
+});
+test("providers share one catalog fetch, and a refresh updates them all", async () => {
+	let ids = ["glm-5.3-flash", "llama4:latest"];
+	let show = new Map<string, unknown>([
+		["glm-5.3-flash", { capabilities: ["tools"] }],
+		["llama4:latest", { capabilities: ["tools"] }],
+	]);
+	const calls = { list: 0, show: 0 };
+	const global = globalThis as { fetch: typeof fetch };
+	global.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+		if (url === LIST_URL) {
+			calls.list++;
+			return new Response(JSON.stringify({ data: ids.map((id) => ({ id })) }), { status: 200 });
+		}
+		calls.show++;
+		const body = JSON.parse((init?.body as string) ?? "{}") as { model?: string };
+		return new Response(JSON.stringify(show.get(body.model ?? "") ?? {}), { status: 200 });
+	}) as typeof fetch;
+
+	const shared = new SharedCatalogCache();
+	const savedA: Parameters<CatalogOps["saveCatalog"]>[1][] = [];
+	const savedB: Parameters<CatalogOps["saveCatalog"]>[1][] = [];
+	const a = new OllamaCloudModels({ ...checkOps(savedA, null, shared), keyOf: async () => "sk-a" }, shownCell());
+	const b = new OllamaCloudModels({ ...checkOps(savedB, null, shared), keyOf: async () => "sk-b" }, shownCell());
+	try {
+		await a.follow("token-a", {} as Context);
+		await b.follow("token-b", {} as Context);
+		const [first, second] = await Promise.all([a.check({} as Context), b.check({} as Context)]);
+		assert.equal(first.kind, "done");
+		assert.equal(second.kind, "done");
+		// One list and one detail probe per model for both providers, though each has its own key.
+		assert.deepEqual(calls, { list: 1, show: 2 });
+		assert.equal(savedA.length, 1);
+		assert.equal(savedB.length, 1);
+		for (const shown of [a.shownNow(), b.shownNow()]) {
+			assert.equal(shown.kind, "listed");
+			assert.deepEqual(shown.kind === "listed" ? shown.infos.map((info) => info.model) : [], [
+				"glm-5.3-flash",
+				"llama4:latest",
+			]);
+		}
+
+		// A Refresh on one reaches the other through the shared catalog (forced past the fresh window).
+		ids = ["glm-5.3-flash", "llama4:latest", "hy4"];
+		show = new Map<string, unknown>([
+			["glm-5.3-flash", { capabilities: ["tools"] }],
+			["llama4:latest", { capabilities: ["tools"] }],
+			["hy4", { capabilities: ["tools"] }],
+		]);
+		await a.refresh();
+		assert.equal(calls.list, 2);
+		assert.equal(calls.show, 5);
+		assert.equal(savedB.length, 2, "the other provider saved the refreshed list too");
+		const other = b.shownNow();
+		assert.equal(other.kind, "listed");
+		const offered = other.kind === "listed" ? other.infos.map((info) => info.model) : [];
+		assert.deepEqual(offered.toSorted(), ["glm-5.3-flash", "hy4", "llama4:latest"]);
+	} finally {
+		a.close();
+		b.close();
+	}
 });

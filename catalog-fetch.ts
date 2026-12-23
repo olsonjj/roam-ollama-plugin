@@ -17,14 +17,28 @@ const CONCURRENCY = 8;
 /** The context window a model with none reported keeps (conservative). */
 const DEFAULT_CONTEXT_LENGTH = 32768;
 
+/** What POST /api/show says a model thinks with: its accepted levels (booleans and effort names) and default. */
+export interface OllamaThinking {
+	values: readonly (boolean | string)[];
+	default?: boolean | string;
+}
+
 /** What POST /api/show answers for one model (what of it is read). */
 export interface OllamaShowResponse {
 	model_info?: Record<string, unknown> | null;
 	capabilities: string[];
+	thinking?: OllamaThinking | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The `thinking` part of an answer (see `OllamaThinking`): absent, null, or a values list with its default. */
+function isOllamaThinking(value: unknown): value is OllamaThinking {
+	if (!isRecord(value) || !Array.isArray(value.values)) return false;
+	if (!value.values.every((level) => typeof level === "boolean" || typeof level === "string")) return false;
+	return value.default === undefined || typeof value.default === "boolean" || typeof value.default === "string";
 }
 
 function isOllamaShowResponse(value: unknown): value is OllamaShowResponse {
@@ -32,7 +46,8 @@ function isOllamaShowResponse(value: unknown): value is OllamaShowResponse {
 		isRecord(value) &&
 		(value.model_info === undefined || value.model_info === null || isRecord(value.model_info)) &&
 		Array.isArray(value.capabilities) &&
-		value.capabilities.every((capability) => typeof capability === "string")
+		value.capabilities.every((capability) => typeof capability === "string") &&
+		(value.thinking === undefined || value.thinking === null || isOllamaThinking(value.thinking))
 	);
 }
 
@@ -115,7 +130,7 @@ export function assembleModel(id: string, data: OllamaShowResponse): Assembled {
 		provider: PROVIDER_TYPE,
 		baseUrl: OLLAMA_V1,
 		reasoning: data.capabilities.includes("thinking"),
-		thinkingLevelMap: resolveThinkingLevelMap(id, data.capabilities),
+		thinkingLevelMap: resolveThinkingLevelMap(id, data.capabilities, data.thinking),
 		input: data.capabilities.includes("vision") ? (["text", "image"] as const) : (["text"] as const),
 		cost: { input: price.input, output: price.output, cacheRead: price.cacheRead, cacheWrite: price.cacheWrite },
 		contextWindow: contextLength(data.model_info ?? {}),
@@ -207,8 +222,9 @@ async function concurrentMap<T, R>(
 
 /**
  * The capabilities of the chat models among `ids`, fetched 8 at a time (`/api/show`, keyless-public, sent with
- * the key as Bearer when one is resolved). Throws when the list fetch fails or every detail fetch fails; the
- * count of the details lost is in the answer, for the caller to decide whether the refresh counts as done.
+ * the key as Bearer when one is resolved). The count of the details lost is in the answer: a caller treats a
+ * partial list as a failed refresh, since a lost detail hides a model. Throws when the list fetch fails or
+ * every detail fetch fails.
  */
 export async function fetchCatalog(
 	ids: readonly string[],

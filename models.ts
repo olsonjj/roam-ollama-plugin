@@ -63,7 +63,7 @@ const RETRY_MS = 15 * 60 * 1000;
 const BUDGET_MS = 30_000;
 
 /** What the models are for a model provider thing now (`shown`). */
-type Shown =
+export type Shown =
 	| { readonly kind: "none" }
 	| {
 			readonly kind: "listed";
@@ -109,7 +109,7 @@ const SUPERSEDED: CheckOutcome = { kind: "superseded" };
 const SIGNED_OUT: CheckOutcome = { kind: "signedOut" };
 
 /** What the fetching of `provider`'s list needs of the served objects: its saved list, its key, the save. */
-type CatalogOps = {
+export type CatalogOps = {
 	/** The saved catalog copy with the token it was fetched with (`null`: none saved). */
 	readonly catalogNow: (context: Context) => Promise<CatalogRow | null>;
 	/** The key of the credential at `token`, decoded (thrown on: the key is not to be had). */
@@ -324,7 +324,11 @@ export class OllamaCloudModels {
 		const signal = AbortSignal.any([stopped, deadline]);
 		const key = await this.#catalog.keyOf(token, context);
 		const ids = await fetchModelIds(key, FETCH_TIMEOUT_MS, signal);
-		const { models } = await fetchCatalog(ids, key, FETCH_TIMEOUT_MS, signal);
+		const { models, failed } = await fetchCatalog(ids, key, FETCH_TIMEOUT_MS, signal);
+		if (failed > 0) {
+			// A partial list is not the catalog: keeping it would hide the models whose details were lost for four hours.
+			throw new Error(`${failed} of Ollama Cloud's models could not be read; keeping the last good list instead.`);
+		}
 		if (models.length === 0) {
 			throw new Error("The models listed at ollama.com here include no model Pi can use.");
 		}

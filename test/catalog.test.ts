@@ -3,7 +3,9 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { Context, Writable } from "@earendil-works/pi-roam/v1";
 import { buildCompat, fetchCatalog, fetchModelIds, isChatModel } from "../catalog-fetch.ts";
+import { type CatalogOps, OllamaCloudModels, type Shown } from "../models.ts";
 
 const LIST_URL = "https://ollama.com/v1/models";
 /** `fetch` stubbed to one `LIST_URL` answer and per-model `SHOW_URL` answers keyed by the model asked. */
@@ -93,6 +95,69 @@ test("a model whose detail probe failed is dropped and counted", async () => {
 		["glm-5.3-flash"],
 	);
 	assert.equal(failed, 1);
+});
+
+/** A shown-list cell with the writable's surface (`self.writable` in the server). */
+function shownCell(): Writable<Shown> {
+	const cell = {
+		value: { kind: "none" } as Shown,
+		set(value: Shown) {
+			cell.value = value;
+		},
+	};
+	return cell as unknown as Writable<Shown>;
+}
+
+/** A check's ops with no saved catalog, a key, and the saves recorded. */
+function checkOps(saved: Parameters<CatalogOps["saveCatalog"]>[1][]): CatalogOps {
+	return {
+		catalogNow: async () => null,
+		keyOf: async () => "sk-test",
+		saveCatalog: async (_token, catalog) => {
+			saved.push(catalog);
+		},
+	};
+}
+
+test("a check whose detail probes all answer saves the whole catalog", async () => {
+	stubFetch(
+		["glm-5.3-flash", "llama4:latest"],
+		new Map<string, unknown>([
+			["glm-5.3-flash", { capabilities: ["tools"] }],
+			["llama4:latest", { capabilities: ["tools"] }],
+		]),
+	);
+	const saved: Parameters<CatalogOps["saveCatalog"]>[1][] = [];
+	const models = new OllamaCloudModels(checkOps(saved), shownCell());
+	await models.follow("token", {} as Context);
+	const outcome = await models.check({} as Context);
+	assert.equal(outcome.kind, "done");
+	assert.equal(saved.length, 1);
+	assert.deepEqual(
+		saved[0]!.models.map((model) => (model as { id: string }).id),
+		["glm-5.3-flash", "llama4:latest"],
+	);
+	const now = models.shownNow();
+	assert.equal(now.kind, "listed");
+	assert.deepEqual(now.kind === "listed" ? now.infos.map((info) => info.model) : [], [
+		"glm-5.3-flash",
+		"llama4:latest",
+	]);
+});
+
+test("a check with a lost detail is failed, not saved as a complete catalog", async () => {
+	stubFetch(
+		["glm-5.3-flash", "llama4:latest"],
+		new Map<string, unknown>([["glm-5.3-flash", { capabilities: ["tools"] }]]),
+	);
+	const saved: Parameters<CatalogOps["saveCatalog"]>[1][] = [];
+	const models = new OllamaCloudModels(checkOps(saved), shownCell());
+	await models.follow("token", {} as Context);
+	const outcome = await models.check({} as Context);
+	assert.equal(outcome.kind, "failed");
+	assert.equal(saved.length, 0, "the surviving models are not saved over the last good list");
+	assert.match(outcome.kind === "failed" ? outcome.reason : "", /1 of Ollama Cloud's models/);
+	assert.equal(models.shownNow().kind, "failed");
 });
 
 test("the clef families are never chat models here even when they carry tools", () => {
